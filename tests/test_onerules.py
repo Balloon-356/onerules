@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -2229,6 +2230,86 @@ class TestV020LibraryMountAndCatalog(IsolatedEnvTestCase):
         self.assertEqual(_snapshot_tree(self.vault / "agents"), snap_agents)
         self.assertEqual(_snapshot_tree(self.home), snap_target_home)
         self.assertEqual(_snapshot_tree(proj), snap_target_proj)
+
+    def test_dashboard_ux_refactor_sections_collapsible_diagnostics_and_js_syntax(self) -> None:
+        init_vault(self.vault)
+        proj = self.root / "ux_proj"
+        proj.mkdir()
+        add_project(self.vault, proj, name="ux_proj")
+
+        # Trigger Codex 32KB warning: global (15,000 B) + ux_proj (20,000 B) = 35,000 B > 32,768 B
+        (self.vault / "global" / "AGENTS.md").write_bytes(b"g" * 15_000)
+        (self.vault / "projects" / "ux_proj" / "AGENTS.md").write_bytes(b"p" * 20_000)
+
+        self._create_library_skill(
+            "constructor",
+            "---\nname: constructor\ndescription: Prototype-safe name check\n---\nBody\n",
+        )
+        mount_asset(self.vault, "global", "constructor")
+        apply_sync(self.vault, load_manifest(self.vault), no_catalog=True)
+
+        html_out = render_dashboard_html(self.vault, load_manifest(self.vault))
+
+        # 1. Global vs Projects separation, collapsible matrix controls, prototype-safe JS, zero innerHTML
+        self.assertIn("全局基线（Global）", html_out)
+        self.assertIn("项目目录（Projects", html_out)
+        self.assertIn("展开全部简介", html_out)
+        self.assertIn("收起全部简介", html_out)
+        self.assertIn("Object.prototype.hasOwnProperty.call", html_out)
+        self.assertIn("Object.create(null)", html_out)
+        self.assertNotIn("innerHTML", html_out)
+
+        # 2. Embedded JSON payload: localized Chinese Codex 32KB warning + stacked bar fields
+        data_match = re.search(
+            r'<script id="onerules-data" type="application/json">(.*?)</script>',
+            html_out,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(data_match)
+        assert data_match is not None
+        data = json.loads(data_match.group(1))
+
+        loc_warnings = data.get("localized_warnings", [])
+        self.assertTrue(loc_warnings)
+        codex_warns = [w for w in loc_warnings if "Codex" in w.get("title", "")]
+        self.assertTrue(codex_warns, msg=loc_warnings)
+        self.assertEqual(codex_warns[0]["scope"], "ux_proj")
+        self.assertTrue(codex_warns[0]["body"])
+        self.assertTrue(codex_warns[0]["suggestion"])
+
+        scopes_by_id = {s["id"]: s for s in data["scopes"]}
+        self.assertTrue(scopes_by_id["global"]["is_global"])
+        self.assertFalse(scopes_by_id["ux_proj"]["is_global"])
+        self.assertTrue(scopes_by_id["ux_proj"]["has_issue"])
+        self.assertEqual(scopes_by_id["ux_proj"]["rule"]["global_bytes"], 15_000)
+        self.assertEqual(scopes_by_id["ux_proj"]["rule"]["bytes"], 20_000)
+        self.assertEqual(scopes_by_id["ux_proj"]["rule"]["codex_chain_bytes"], 35_000)
+
+        # Prototype-safe skill entry ('constructor') present cleanly
+        skills_by_name = {s["name"]: s for s in data["skills"]}
+        self.assertIn("constructor", skills_by_name)
+        self.assertTrue(skills_by_name["constructor"]["inherited_from_global"])
+
+        # 3. Validate inline <script> JavaScript syntax with `node --check` if available
+        js_match = re.search(
+            r'<script id="onerules-data" type="application/json">.*?</script>\s*<script>(.*?)</script>',
+            html_out,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(js_match)
+        assert js_match is not None
+        node_bin = shutil.which("node")
+        if node_bin is not None:
+            js_file = self.root / "dashboard_check.js"
+            js_file.write_text(js_match.group(1), encoding="utf-8")
+            cp_node = subprocess.run(
+                [node_bin, "--check", str(js_file)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(cp_node.returncode, 0, msg=cp_node.stderr)
+
 
 
 

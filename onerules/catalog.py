@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +27,11 @@ _GLOBAL_TOOL_SKILL_PATHS = {
     "claude": "~/.claude/skills/",
     "codex": "~/.codex/skills/",
     "antigravity": "~/.gemini/config/skills/",
+}
+_GLOBAL_TOOL_ROOT_PATHS = {
+    "claude": "~/.claude/",
+    "codex": "~/.codex/",
+    "antigravity": "~/.gemini/",
 }
 _TOOL_DISPLAY_NAMES = {
     "claude": "Claude Code",
@@ -277,7 +283,9 @@ def write_skills_catalog(
     return _atomic_write_text_file(target, content)
 
 
-def _read_safe_rule_info(vault_dir: Path, vault_root: Path, rel_path: str | None, label: str) -> dict[str, Any]:
+def _read_safe_rule_info(
+    vault_dir: Path, vault_root: Path, rel_path: str | None, label: str
+) -> dict[str, Any]:
     if rel_path is None:
         return {"rel": None, "exists": False, "bytes": 0, "text": "", "unsafe_symlink": False}
     rule_path = resolve_vault_subpath(vault_dir, rel_path, label)
@@ -348,6 +356,148 @@ def _scan_local_agent_infos(
     return found
 
 
+def _fmt_kb(num_bytes: int) -> str:
+    return f"{num_bytes / 1024:.1f} KB"
+
+
+_RE_CODEX_CHAIN_WARN = re.compile(
+    r"^Size warning: (.+?) rules total (\d+) bytes \(> (\d+) bytes Codex project_doc_max_bytes limit\)\.$"
+)
+_RE_CODEX_GLOBAL_WARN = re.compile(
+    r"^Size warning: global rules \(.+?\) is (\d+) bytes \(> (\d+) bytes Codex project_doc_max_bytes limit\)\.$"
+)
+_RE_AGY_GLOBAL_WARN = re.compile(
+    r"^Size warning: global rules \(.+?\) is (\d+) bytes \(> (\d+) bytes Antigravity limit\)\.$"
+)
+_RE_AGY_PROJ_WARN = re.compile(
+    r"^Size warning: project '([^']+)' rules \(.+?\) is (\d+) bytes \(> (\d+) bytes Antigravity limit\)\.$"
+)
+_RE_MISSING_PROJ_DIR = re.compile(
+    r"^Registered project '([^']+)' directory does not exist: (.+)$"
+)
+_RE_MISSING_RULES = re.compile(
+    r"^Missing rules file for scope '([^']+)': (.+)$"
+)
+_RE_NESTED_PROJ = re.compile(
+    r"^Nested project warning: '([^']+)' \(.+?\) is an ancestor of '([^']+)' \(.+?\) outside a shared Git repository"
+)
+
+
+def _localize_warning(raw: str) -> dict[str, Any]:
+    m = _RE_CODEX_CHAIN_WARN.match(raw)
+    if m:
+        chain_str, total_s, limit_s = m.group(1), m.group(2), m.group(3)
+        total_b = int(total_s)
+        limit_b = int(limit_s)
+        over_b = total_b - limit_b
+        last_part = chain_str.split(" + ")[-1].strip("'")
+        return {
+            "raw": raw,
+            "scope": last_part,
+            "title": f"Codex 规则叠加超限（{last_part}）",
+            "body": (
+                f"{chain_str} 规则总计 {_fmt_kb(total_b)}（{total_b:,} B），"
+                f"超出 Codex 上限 {_fmt_kb(limit_b)}（{limit_b:,} B）+{over_b:,} B，末尾内容可能被静默截断。"
+            ),
+            "suggestion": f"建议精简 global/AGENTS.md 或 projects/{last_part}/AGENTS.md。",
+        }
+
+    m = _RE_CODEX_GLOBAL_WARN.match(raw)
+    if m:
+        total_b, limit_b = int(m.group(1)), int(m.group(2))
+        return {
+            "raw": raw,
+            "scope": "global",
+            "title": "全局规则超出 Codex 上限",
+            "body": (
+                f"global/AGENTS.md 共 {_fmt_kb(total_b)}（{total_b:,} B），"
+                f"超出 Codex 上限 {_fmt_kb(limit_b)}（{limit_b:,} B）+{total_b - limit_b:,} B。"
+            ),
+            "suggestion": "建议精简 global/AGENTS.md，将项目专属约束下沉到对应项目目录。",
+        }
+
+    m = _RE_AGY_GLOBAL_WARN.match(raw)
+    if m:
+        total_b, limit_b = int(m.group(1)), int(m.group(2))
+        return {
+            "raw": raw,
+            "scope": "global",
+            "title": "全局规则超出 Antigravity 上限",
+            "body": (
+                f"global/AGENTS.md 共 {_fmt_kb(total_b)}（{total_b:,} B），"
+                f"超出 Antigravity 单文件上限 {_fmt_kb(limit_b)}（{limit_b:,} B）+{total_b - limit_b:,} B。"
+            ),
+            "suggestion": "建议精简 global/AGENTS.md。",
+        }
+
+    m = _RE_AGY_PROJ_WARN.match(raw)
+    if m:
+        pid, total_b, limit_b = m.group(1), int(m.group(2)), int(m.group(3))
+        return {
+            "raw": raw,
+            "scope": pid,
+            "title": f"单文件超限（{pid}）",
+            "body": (
+                f"{pid} 规则文件共 {_fmt_kb(total_b)}（{total_b:,} B），"
+                f"超出 Antigravity 单文件上限 {_fmt_kb(limit_b)}（{limit_b:,} B）+{total_b - limit_b:,} B。"
+            ),
+            "suggestion": f"建议精简 projects/{pid}/AGENTS.md。",
+        }
+
+    if "Claude Code may double-load it" in raw:
+        return {
+            "raw": raw,
+            "scope": "global",
+            "title": "遗留 ~/CLAUDE.md 重复加载风险",
+            "body": "检测到 ~/CLAUDE.md 仍然存在，Claude Code 会同时加载它与 ~/.claude/CLAUDE.md。",
+            "suggestion": "确认内容已迁移到 ~/.onerules/global/AGENTS.md 后，可删除 ~/CLAUDE.md。",
+        }
+
+    m = _RE_NESTED_PROJ.match(raw)
+    if m:
+        anc_id, desc_id = m.group(1), m.group(2)
+        return {
+            "raw": raw,
+            "scope": desc_id,
+            "title": f"跨仓库嵌套目录（{anc_id} ⊃ {desc_id}）",
+            "body": (
+                f"{anc_id} 与 {desc_id} 存在路径包含关系且不在同一 Git 仓库内，"
+                "Claude Code 会向上继承父目录规则，而 Codex 不会。"
+            ),
+            "suggestion": "如不希望规则叠加，请检查注册路径或在独立目录中维护。",
+        }
+
+    m = _RE_MISSING_PROJ_DIR.match(raw)
+    if m:
+        pid, missing_path = m.group(1), m.group(2)
+        return {
+            "raw": raw,
+            "scope": pid,
+            "title": f"项目目录不存在（{pid}）",
+            "body": f"登记的路径在磁盘上不存在：{missing_path}",
+            "suggestion": f"若该项目已迁移或废弃，可运行 onerules detach {pid}。",
+        }
+
+    m = _RE_MISSING_RULES.match(raw)
+    if m:
+        scope_name, rel_rules = m.group(1), m.group(2)
+        return {
+            "raw": raw,
+            "scope": scope_name,
+            "title": f"规则文件缺失（{scope_name}）",
+            "body": f"清单配置的规则文件不存在：{rel_rules}",
+            "suggestion": "请创建该文件，或在 manifest.json 中将对应的 rules 设为 null。",
+        }
+
+    return {
+        "raw": raw,
+        "scope": None,
+        "title": "诊断提示",
+        "body": raw,
+        "suggestion": "",
+    }
+
+
 def _collect_dashboard_data(vault_dir: Path, manifest: Manifest) -> dict[str, Any]:
     # Lazy import avoids circular dependency: syncer -> catalog -> checker -> syncer.
     from onerules.checker import (
@@ -371,6 +521,8 @@ def _collect_dashboard_data(vault_dir: Path, manifest: Manifest) -> dict[str, An
 
     sorted_pids = sorted(manifest.projects)
     scope_names: list[str] = ["global", *sorted_pids]
+    localized_warnings = [_localize_warning(w) for w in report.warnings]
+    warning_scopes = {lw["scope"] for lw in localized_warnings if lw["scope"] is not None}
 
     # Rule info and Codex ancestor chains
     global_rule = _read_safe_rule_info(
@@ -457,14 +609,29 @@ def _collect_dashboard_data(vault_dir: Path, manifest: Manifest) -> dict[str, An
                     {"scope": sname, "target_name": skill_name, "origin": "local"}
                 )
             cells[sname] = cell_items
+
+        in_global = bool(cells["global"])
+        proj_mount_count = sum(1 for pid in sorted_pids if cells[pid])
+        if in_global and proj_mount_count == 0:
+            mount_summary = "全局"
+        elif in_global:
+            mount_summary = f"全局 + {proj_mount_count} 项目"
+        elif proj_mount_count > 0:
+            mount_summary = f"{proj_mount_count} 个项目"
+        else:
+            mount_summary = "未装配"
+
         skills_rows.append(
             {
                 "name": skill_name,
                 "origin": "library",
+                "source_path": f"{manifest.skills_library}/{skill_name}/",
                 "summary": summary,
                 "description": full_desc,
                 "file_count": file_count,
                 "mounted": bool(mounted_in),
+                "inherited_from_global": in_global,
+                "mount_summary": mount_summary,
                 "mounted_in": mounted_in,
                 "cells": cells,
             }
@@ -484,25 +651,46 @@ def _collect_dashboard_data(vault_dir: Path, manifest: Manifest) -> dict[str, An
         file_count = 0
         cells = {}
         mounted_in = []
+        local_paths: list[str] = []
         for sname in scope_names:
             if local_name in local_skill_details[sname]:
                 s, d, fc = local_skill_details[sname][local_name]
                 if not summary and (s or d or fc):
                     summary, full_desc, file_count = s, d, fc
+                rel_base = (
+                    manifest.global_config.skills_dir
+                    if sname == "global"
+                    else manifest.projects[sname].skills_dir
+                )
+                if rel_base:
+                    local_paths.append(f"{rel_base}/{local_name}/")
                 cells[sname] = [{"type": "local", "target_name": local_name, "aliased": False}]
                 mounted_in.append(
                     {"scope": sname, "target_name": local_name, "origin": "local"}
                 )
             else:
                 cells[sname] = []
+
+        in_global = bool(cells["global"])
+        proj_mount_count = sum(1 for pid in sorted_pids if cells[pid])
+        if in_global and proj_mount_count == 0:
+            mount_summary = "全局局部"
+        elif proj_mount_count > 0:
+            mount_summary = f"{proj_mount_count} 处局部"
+        else:
+            mount_summary = "局部"
+
         skills_rows.append(
             {
                 "name": local_name,
                 "origin": "local",
+                "source_path": "、".join(local_paths),
                 "summary": summary,
                 "description": full_desc,
                 "file_count": file_count,
                 "mounted": True,
+                "inherited_from_global": in_global,
+                "mount_summary": mount_summary,
                 "mounted_in": mounted_in,
                 "cells": cells,
             }
@@ -624,9 +812,9 @@ def _collect_dashboard_data(vault_dir: Path, manifest: Manifest) -> dict[str, An
     # Scopes summary list
     global_path_label = (
         " · ".join(
-            _GLOBAL_TOOL_SKILL_PATHS[t]
+            _GLOBAL_TOOL_ROOT_PATHS[t]
             for t in manifest.tools
-            if t in _GLOBAL_TOOL_SKILL_PATHS
+            if t in _GLOBAL_TOOL_ROOT_PATHS
         )
         or "~/.claude/ · ~/.codex/ · ~/.gemini/"
     )
@@ -634,8 +822,9 @@ def _collect_dashboard_data(vault_dir: Path, manifest: Manifest) -> dict[str, An
     for sname in scope_names:
         if sname == "global":
             rule_info = dict(global_rule)
+            ancestors_bytes = 0
             codex_chain_bytes = global_rule["bytes"]
-            codex_chain_label = "global"
+            codex_chain_label = "全局"
             path_label = global_path_label
             s_mounts = scope_skill_mounts["global"]
             a_mounts = scope_agent_mounts["global"]
@@ -657,22 +846,37 @@ def _collect_dashboard_data(vault_dir: Path, manifest: Manifest) -> dict[str, An
                         and proj_git_roots[other_id] == p_git
                     ):
                         ancestors.append(other_id)
-            codex_chain_bytes = (
-                global_rule["bytes"]
-                + sum(proj_rules[anc]["bytes"] for anc in ancestors)
-                + rule_info["bytes"]
-            )
-            codex_chain_label = " + ".join(["global", *ancestors, sname])
+            ancestors_bytes = sum(proj_rules[anc]["bytes"] for anc in ancestors)
+            codex_chain_bytes = global_rule["bytes"] + ancestors_bytes + rule_info["bytes"]
+            if ancestors:
+                codex_chain_label = " + ".join(["全局", *ancestors, "本项目"])
+            else:
+                codex_chain_label = "全局 + 本项目"
             path_label = manifest.projects[sname].path
             s_mounts = scope_skill_mounts[sname]
             a_mounts = scope_agent_mounts[sname]
             local_skills = sorted(local_skill_details[sname])
             local_agents = sorted(local_agents_by_scope[sname])
 
+        rule_info["global_bytes"] = global_rule["bytes"]
+        rule_info["ancestors_bytes"] = ancestors_bytes
         rule_info["antigravity_limit"] = ANTIGRAVITY_RULE_MAX_BYTES
         rule_info["codex_chain_bytes"] = codex_chain_bytes
         rule_info["codex_limit"] = CODEX_DOC_MAX_BYTES
         rule_info["codex_chain_label"] = codex_chain_label
+
+        sync_info = sync_by_scope.get(
+            sname,
+            {"up_to_date": 0, "pending_update": 0, "missing": 0, "drift": 0},
+        )
+        has_sync_issue = (
+            sync_info["pending_update"] + sync_info["missing"] + sync_info["drift"]
+        ) > 0
+        has_size_issue = (
+            ("antigravity" in manifest.tools and rule_info["bytes"] > ANTIGRAVITY_RULE_MAX_BYTES)
+            or ("codex" in manifest.tools and codex_chain_bytes > CODEX_DOC_MAX_BYTES)
+        )
+        has_issue = has_sync_issue or has_size_issue or (sname in warning_scopes)
 
         skill_items = [
             {"source": m.source, "target_name": m.target_name, "aliased": m.is_aliased, "local": False}
@@ -692,12 +896,11 @@ def _collect_dashboard_data(vault_dir: Path, manifest: Manifest) -> dict[str, An
         scopes_data.append(
             {
                 "id": sname,
-                "label": "全局（global）" if sname == "global" else sname,
+                "is_global": sname == "global",
+                "label": "全局基线（Global）" if sname == "global" else sname,
                 "path": path_label,
-                "sync": sync_by_scope.get(
-                    sname,
-                    {"up_to_date": 0, "pending_update": 0, "missing": 0, "drift": 0},
-                ),
+                "sync": sync_info,
+                "has_issue": has_issue,
                 "rule": rule_info,
                 "skills_count": len(skill_items),
                 "agents_count": len(agent_items),
@@ -706,32 +909,45 @@ def _collect_dashboard_data(vault_dir: Path, manifest: Manifest) -> dict[str, An
             }
         )
 
-    total_targets = sum(
-        sc["sync"]["up_to_date"]
-        + sc["sync"]["pending_update"]
-        + sc["sync"]["missing"]
-        + sc["sync"]["drift"]
+    synced_targets = sum(sc["sync"]["up_to_date"] for sc in scopes_data)
+    pending_targets = sum(sc["sync"]["pending_update"] for sc in scopes_data)
+    missing_targets = sum(sc["sync"]["missing"] for sc in scopes_data)
+    drift_targets = sum(sc["sync"]["drift"] for sc in scopes_data)
+    total_targets = synced_targets + pending_targets + missing_targets + drift_targets
+    synced_scopes = sum(
+        1
         for sc in scopes_data
+        if (sc["sync"]["pending_update"] + sc["sync"]["missing"] + sc["sync"]["drift"]) == 0
     )
     total_lib_skills = len(library_skills)
     mounted_lib_skills = sum(1 for name in library_skills if name in mounted_skill_sources)
+
+    summary_obj = {
+        "scopes": len(scopes_data),
+        "projects": len(sorted_pids),
+        "synced_scopes": synced_scopes,
+        "targets": total_targets,
+        "synced_targets": synced_targets,
+        "pending_targets": pending_targets,
+        "missing_targets": missing_targets,
+        "drift_targets": drift_targets,
+        "skills_total": total_lib_skills,
+        "skills_mounted": mounted_lib_skills,
+        "skills_standby": total_lib_skills - mounted_lib_skills,
+        "skills_local_only": len(local_only_names),
+        "agents_total": len(agents_rows),
+        "warnings": len(report.warnings),
+    }
 
     return {
         "version": __version__,
         "vault_dir": str(vault_dir),
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "tools": [{"id": t, "label": _TOOL_DISPLAY_NAMES.get(t, t)} for t in manifest.tools],
-        "kpis": {
-            "scopes": len(scopes_data),
-            "targets": total_targets,
-            "skills_total": total_lib_skills,
-            "skills_mounted": mounted_lib_skills,
-            "skills_standby": total_lib_skills - mounted_lib_skills,
-            "skills_local_only": len(local_only_names),
-            "agents_total": len(agents_rows),
-            "warnings": len(report.warnings),
-        },
+        "summary": summary_obj,
+        "kpis": dict(summary_obj),
         "warnings": list(report.warnings),
+        "localized_warnings": localized_warnings,
         "scope_names": scope_names,
         "scopes": scopes_data,
         "skills": skills_rows,
@@ -772,6 +988,7 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     --text-muted: #475569;
     --text-subtle: #64748b;
     --accent: #2563eb;
+    --accent-dark: #1d4ed8;
     --accent-soft: #eff6ff;
     --ok: #15803d;
     --ok-bg: #dcfce7;
@@ -795,7 +1012,7 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     -webkit-font-smoothing: antialiased;
   }}
   .container {{
-    max-width: 1320px;
+    max-width: 1360px;
     margin: 0 auto;
     padding: 24px 20px 48px;
   }}
@@ -823,7 +1040,7 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    padding: 2px 9px;
+    padding: 2px 10px;
     border-radius: 999px;
     font-size: 12px;
     font-weight: 600;
@@ -842,21 +1059,27 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     color: var(--text-muted);
     display: flex;
     flex-wrap: wrap;
-    gap: 12px;
+    gap: 14px;
     align-items: center;
   }}
   code, .mono {{
     font-family: var(--mono);
     font-size: 0.9em;
   }}
-  .tool-pills {{
+  .tool-bar {{
     display: flex;
-    gap: 6px;
+    align-items: center;
+    gap: 8px;
     flex-wrap: wrap;
+  }}
+  .tool-bar-label {{
+    font-size: 12px;
+    color: var(--text-subtle);
+    font-weight: 600;
   }}
   .kpi-grid {{
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
     gap: 12px;
     margin-bottom: 18px;
   }}
@@ -866,18 +1089,20 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     border-radius: var(--radius);
     padding: 14px 16px;
   }}
+  .kpi-card-warn {{
+    border-color: #f59e0b;
+    background: #fffbeb;
+  }}
   .kpi-label {{
     font-size: 12px;
     color: var(--text-subtle);
     font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
   }}
   .kpi-value {{
-    font-size: 24px;
+    font-size: 23px;
     font-weight: 700;
     margin-top: 4px;
-    line-height: 1.2;
+    line-height: 1.25;
   }}
   .kpi-sub {{
     font-size: 12px;
@@ -899,19 +1124,37 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
   }}
   .banner-warn {{
     background: var(--warn-bg);
-    border-color: #fde68a;
+    border-color: #f59e0b;
     color: #78350f;
   }}
   .banner-title {{
     font-weight: 700;
-    margin-bottom: 6px;
+    margin-bottom: 8px;
   }}
-  .banner ul {{
-    margin: 0;
-    padding-left: 18px;
+  .warn-list {{
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
   }}
-  .banner li + li {{
-    margin-top: 4px;
+  .warn-item {{
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    background: rgba(255, 255, 255, 0.72);
+    border: 1px solid #fcd34d;
+    border-radius: 8px;
+  }}
+  .warn-title {{
+    font-weight: 700;
+    color: #92400e;
+  }}
+  .warn-sub {{
+    font-size: 12px;
+    color: #78350f;
+    margin-top: 2px;
   }}
   .tabs {{
     display: flex;
@@ -932,25 +1175,65 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     cursor: pointer;
     font-family: var(--sans);
   }}
-  .tab-btn:hover {{
-    color: var(--text);
-  }}
+  .tab-btn:hover {{ color: var(--text); }}
   .tab-btn.active {{
     color: var(--accent);
     border-bottom-color: var(--accent);
   }}
-  .panel {{
-    display: none;
+  .panel {{ display: none; }}
+  .panel.active {{ display: block; }}
+  .section-note {{
+    font-size: 12px;
+    color: var(--text-muted);
+    background: var(--surface-muted);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+    margin-bottom: 16px;
   }}
-  .panel.active {{
-    display: block;
+  .section-header {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin: 20px 0 12px;
+  }}
+  .section-header:first-of-type {{
+    margin-top: 0;
+  }}
+  .section-title {{
+    font-size: 16px;
+    font-weight: 700;
+    margin: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }}
+  .section-sub-text {{
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-subtle);
   }}
   .card {{
     background: var(--surface);
     border: 1px solid var(--border);
     border-radius: var(--radius);
     padding: 16px;
-    margin-bottom: 14px;
+    margin-bottom: 12px;
+    transition: box-shadow 0.2s ease, border-color 0.2s ease;
+  }}
+  .card-global {{
+    background: #f0f7ff;
+    border-color: #bfdbfe;
+    border-left: 4px solid var(--accent);
+  }}
+  .card-issue {{
+    border-color: #f59e0b;
+    border-left: 4px solid #d97706;
+  }}
+  .card-pulse {{
+    box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.35);
   }}
   .scope-head {{
     display: flex;
@@ -991,12 +1274,12 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
   .pill-muted {{ background: var(--surface-muted); color: var(--text-muted); }}
   .budget-grid {{
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
     gap: 12px;
     margin-bottom: 12px;
   }}
   .budget-box {{
-    background: var(--bg);
+    background: rgba(255, 255, 255, 0.85);
     border: 1px solid var(--border);
     border-radius: 8px;
     padding: 10px 12px;
@@ -1004,40 +1287,63 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
   .budget-row {{
     display: flex;
     justify-content: space-between;
+    align-items: baseline;
     font-size: 12px;
     color: var(--text-muted);
     margin-bottom: 6px;
     gap: 8px;
+    flex-wrap: wrap;
+  }}
+  .budget-note {{
+    font-size: 12px;
+    color: var(--text-muted);
+    padding: 6px 0 2px;
   }}
   .bar-track {{
-    height: 8px;
+    height: 9px;
     background: var(--border);
     border-radius: 999px;
     overflow: hidden;
+    display: flex;
   }}
   .bar-fill {{
     height: 100%;
-    border-radius: 999px;
     transition: width 0.2s ease;
   }}
+  .bar-global {{ background: #1e40af; }}
   .bar-ok {{ background: #16a34a; }}
+  .bar-proj {{ background: #60a5fa; }}
   .bar-warn {{ background: #d97706; }}
   .bar-danger {{ background: #dc2626; }}
+  .stack-legend {{
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 11px;
+    color: var(--text-subtle);
+    margin-top: 6px;
+  }}
+  .dot {{
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    margin-right: 4px;
+    vertical-align: middle;
+  }}
   .btn-toggle {{
     appearance: none;
-    background: var(--surface-muted);
+    background: var(--surface);
     border: 1px solid var(--border);
     border-radius: 6px;
-    padding: 5px 10px;
+    padding: 4px 10px;
     font-size: 12px;
     font-weight: 600;
     color: var(--text);
     cursor: pointer;
     font-family: var(--sans);
   }}
-  .btn-toggle:hover {{
-    background: #e2e8f0;
-  }}
+  .btn-toggle:hover {{ background: var(--surface-muted); }}
   pre.rule-preview {{
     margin: 10px 0 0;
     padding: 12px;
@@ -1057,7 +1363,7 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     flex-wrap: wrap;
     gap: 10px;
     align-items: center;
-    margin-bottom: 14px;
+    margin-bottom: 10px;
   }}
   .input {{
     padding: 7px 11px;
@@ -1067,11 +1373,9 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     background: var(--surface);
     color: var(--text);
     font-family: var(--sans);
-    min-width: 220px;
+    min-width: 230px;
   }}
-  select.input {{
-    min-width: 160px;
-  }}
+  select.input {{ min-width: 150px; }}
   .chip-group {{
     display: flex;
     gap: 6px;
@@ -1094,6 +1398,15 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     border-color: var(--accent);
     color: #ffffff;
   }}
+  .legend-bar {{
+    font-size: 12px;
+    color: var(--text-muted);
+    margin-bottom: 10px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: center;
+  }}
   .table-wrap {{
     background: var(--surface);
     border: 1px solid var(--border);
@@ -1106,55 +1419,92 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     font-size: 13px;
   }}
   th, td {{
-    padding: 10px 12px;
+    padding: 9px 10px;
     border-bottom: 1px solid var(--border);
     text-align: left;
-    vertical-align: top;
+    vertical-align: middle;
   }}
   th {{
     background: var(--surface-muted);
     font-weight: 700;
     font-size: 12px;
     color: var(--text-muted);
-    white-space: nowrap;
+  }}
+  th.proj-col {{
+    max-width: 112px;
+    min-width: 74px;
+    white-space: normal;
+    word-break: break-word;
+    line-height: 1.25;
   }}
   th.sticky-col, td.sticky-col {{
     position: sticky;
     left: 0;
     z-index: 2;
     background: var(--surface);
-    min-width: 240px;
-    max-width: 340px;
+    min-width: 220px;
+    max-width: 300px;
     border-right: 1px solid var(--border);
   }}
   th.sticky-col {{
     background: var(--surface-muted);
     z-index: 3;
   }}
-  tr.skill-row {{
-    cursor: pointer;
+  th.col-global, td.col-global {{
+    background: #eff6ff;
+    border-right: 2px solid #93c5fd;
+    min-width: 82px;
   }}
-  tr.skill-row:hover td {{
-    background: #f8fafc;
+  th.col-global {{
+    background: #dbeafe;
+    color: var(--accent-dark);
   }}
+  th.col-summary, td.col-summary {{
+    border-left: 1px solid var(--border);
+    white-space: nowrap;
+    font-size: 12px;
+    color: var(--text-muted);
+    text-align: right;
+  }}
+  tr.skill-row {{ cursor: pointer; }}
+  tr.skill-row:hover td {{ background: #f8fafc; }}
+  tr.skill-row:hover td.col-global {{ background: #e0edff; }}
   tr.skill-detail td {{
     background: #f8fafc;
     font-size: 12px;
     color: var(--text-muted);
+    vertical-align: top;
+    padding: 12px 14px;
+  }}
+  .skill-cell-main {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
   }}
   .skill-name {{
     font-family: var(--mono);
     font-weight: 700;
     color: var(--text);
   }}
-  .skill-desc {{
-    font-size: 12px;
-    color: var(--text-muted);
-    margin-top: 2px;
+  .skill-toggle-hint {{
+    font-size: 11px;
+    color: var(--text-subtle);
+    white-space: nowrap;
+    flex-shrink: 0;
   }}
   .cell-center {{
     text-align: center;
     white-space: nowrap;
+  }}
+  .inherit-dot {{
+    color: #94a3b8;
+    font-weight: 700;
+    font-size: 16px;
+    cursor: help;
+  }}
+  .dash-muted {{
+    color: #cbd5e1;
   }}
   .empty-state {{
     background: var(--surface);
@@ -1169,11 +1519,31 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     flex-wrap: wrap;
     gap: 6px;
     margin-top: 8px;
+    align-items: center;
   }}
   h3.section-sub {{
     margin: 18px 0 10px;
     font-size: 15px;
     font-weight: 700;
+  }}
+  .cli-grid {{
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+  }}
+  .cli-item {{
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 12px;
+  }}
+  .cli-item code {{
+    display: block;
+    font-weight: 700;
+    color: var(--accent-dark);
+    margin-bottom: 4px;
   }}
 </style>
 </head>
@@ -1184,24 +1554,26 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
       <div class="brand">
         <h1>onerules 资产装配看板</h1>
         <span class="badge badge-accent" id="version-badge"></span>
-        <span class="badge">只读视图 · Single Source of Truth</span>
+        <span class="badge">只读快照（修改请改真源并运行 onerules sync）</span>
       </div>
       <div class="meta-line">
-        <span>真源路径：<code id="vault-path"></code></span>
+        <span>配置源目录：<code id="vault-path"></code></span>
         <span>生成时间：<span id="generated-at"></span></span>
       </div>
     </div>
-    <div class="tool-pills" id="tool-pills"></div>
+    <div class="tool-bar" id="tool-pills">
+      <span class="tool-bar-label">已启用同步工具：</span>
+    </div>
   </header>
 
   <section class="kpi-grid" id="kpi-grid"></section>
   <section id="warnings-banner"></section>
 
-  <nav class="tabs" role="tablist">
-    <button class="tab-btn active" data-tab="rules" type="button">总览与规则</button>
-    <button class="tab-btn" data-tab="skills" type="button">Skills 装配矩阵</button>
-    <button class="tab-btn" data-tab="agents" type="button">Agents 子代理</button>
-    <button class="tab-btn" data-tab="mappings" type="button">三家映射参考</button>
+  <nav class="tabs" role="tablist" id="tabs-bar">
+    <button class="tab-btn active" data-tab="rules" type="button" id="tab-btn-rules"></button>
+    <button class="tab-btn" data-tab="skills" type="button" id="tab-btn-skills"></button>
+    <button class="tab-btn" data-tab="agents" type="button" id="tab-btn-agents"></button>
+    <button class="tab-btn" data-tab="mappings" type="button" id="tab-btn-mappings">路径与同步机制</button>
   </nav>
 
   <section class="panel active" id="panel-rules"></section>
@@ -1216,6 +1588,10 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
   "use strict";
   var data = JSON.parse(document.getElementById("onerules-data").textContent);
 
+  function hasOwn(obj, key) {{
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  }}
+
   function el(tag, className, text) {{
     var node = document.createElement(tag);
     if (className) node.className = className;
@@ -1227,6 +1603,18 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     while (node.firstChild) node.removeChild(node.firstChild);
   }}
 
+  function fmtKB(bytes) {{
+    return (bytes / 1024).toFixed(1) + " KB";
+  }}
+
+  function fmtPct(current, limit) {{
+    if (!limit || limit <= 0) return "0%";
+    if (current > limit) {{
+      return ((current / limit) * 100).toFixed(1) + "%，超限 +" + (current - limit).toLocaleString() + " B";
+    }}
+    return Math.round((current / limit) * 100) + "%";
+  }}
+
   // Header
   document.getElementById("version-badge").textContent = "v" + data.version;
   document.getElementById("vault-path").textContent = data.vault_dir;
@@ -1236,60 +1624,59 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     toolPills.appendChild(el("span", "badge badge-accent", t.label));
   }});
 
-  // KPIs
+  // Tab live counts
+  var summary = data.summary || data.kpis;
+  document.getElementById("tab-btn-rules").textContent = "总览与规则 (" + summary.scopes + ")";
+  document.getElementById("tab-btn-skills").textContent = "Skills 矩阵 (" + data.skills.length + ")";
+  document.getElementById("tab-btn-agents").textContent = "Agents 子代理 (" + data.agents.length + ")";
+
+  // KPIs (5 cards)
   var kpiGrid = document.getElementById("kpi-grid");
-  var kpis = data.kpis;
+  var syncPct = summary.targets > 0
+    ? (summary.synced_targets === summary.targets ? "100%" : ((summary.synced_targets / summary.targets) * 100).toFixed(1) + "%")
+    : "100%";
+  var syncIssues = (summary.pending_targets || 0) + (summary.missing_targets || 0) + (summary.drift_targets || 0);
   var kpiItems = [
     {{
-      label: "纳管作用域",
-      value: String(kpis.scopes),
-      sub: "1 个 global + " + Math.max(0, kpis.scopes - 1) + " 个项目"
+      label: "配置范围",
+      value: String(summary.scopes),
+      sub: "1 个全局基线 + " + Math.max(0, summary.scopes - 1) + " 个项目目录",
+      warn: false
     }},
     {{
-      label: "托管目标文件",
-      value: String(kpis.targets),
-      sub: "跨已启用工具的去重分发数"
+      label: "同步一致性",
+      value: syncPct + " (" + summary.synced_scopes + "/" + summary.scopes + ")",
+      sub: (summary.pending_targets || 0) + " 待更新 · " + (summary.missing_targets || 0) + " 缺失 · " + (summary.drift_targets || 0) + " 漂移",
+      warn: syncIssues > 0
     }},
     {{
-      label: "统一库 Skills",
-      value: kpis.skills_mounted + " / " + kpis.skills_total,
-      sub: "已装配 " + kpis.skills_mounted + " · 备用 " + kpis.skills_standby + (kpis.skills_local_only ? " · 局部 " + kpis.skills_local_only : "")
+      label: "分发实体文件",
+      value: summary.targets.toLocaleString(),
+      sub: "写入三家工具目录的文件总数，含 Skill 内脚本与文档",
+      warn: false
     }},
     {{
-      label: "Agents 子代理",
-      value: String(kpis.agents_total),
-      sub: "统一库与局部子代理总数"
+      label: "公共 Skills 库",
+      value: summary.skills_total + " 个",
+      sub: "已启用 " + summary.skills_mounted + " · 备用未分配 " + summary.skills_standby + (summary.skills_local_only ? " · 局部 " + summary.skills_local_only : ""),
+      warn: false
     }},
     {{
-      label: "诊断告警",
-      value: String(kpis.warnings),
-      sub: kpis.warnings === 0 ? "状态健康" : "请查看下方提示"
+      label: "规则与体量告警",
+      value: summary.warnings > 0 ? (summary.warnings + " 项需关注") : "0 项",
+      sub: summary.warnings === 0 ? "全部检查正常" : "请查看下方诊断建议",
+      warn: summary.warnings > 0
     }}
   ];
   kpiItems.forEach(function (item) {{
-    var card = el("div", "kpi-card");
+    var card = el("div", "kpi-card" + (item.warn ? " kpi-card-warn" : ""));
     card.appendChild(el("div", "kpi-label", item.label));
     card.appendChild(el("div", "kpi-value", item.value));
     card.appendChild(el("div", "kpi-sub", item.sub));
     kpiGrid.appendChild(card);
   }});
 
-  // Warnings banner
-  var bannerHost = document.getElementById("warnings-banner");
-  if (!data.warnings.length) {{
-    bannerHost.appendChild(el("div", "banner banner-ok", "全部诊断检查通过（0 告警）"));
-  }} else {{
-    var b = el("div", "banner banner-warn");
-    b.appendChild(el("div", "banner-title", "诊断告警（" + data.warnings.length + " 项）"));
-    var ul = el("ul");
-    data.warnings.forEach(function (w) {{
-      ul.appendChild(el("li", "", w));
-    }});
-    b.appendChild(ul);
-    bannerHost.appendChild(b);
-  }}
-
-  // Tabs
+  // Tabs switching
   var tabButtons = document.querySelectorAll(".tab-btn");
   var panels = {{
     rules: document.getElementById("panel-rules"),
@@ -1297,93 +1684,318 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     agents: document.getElementById("panel-agents"),
     mappings: document.getElementById("panel-mappings")
   }};
+
+  function switchTab(name) {{
+    tabButtons.forEach(function (b) {{
+      b.classList.toggle("active", b.getAttribute("data-tab") === name);
+    }});
+    Object.keys(panels).forEach(function (k) {{
+      panels[k].classList.toggle("active", k === name);
+    }});
+  }}
+
   tabButtons.forEach(function (btn) {{
     btn.addEventListener("click", function () {{
-      var name = btn.getAttribute("data-tab");
-      tabButtons.forEach(function (b) {{ b.classList.remove("active"); }});
-      btn.classList.add("active");
-      Object.keys(panels).forEach(function (k) {{
-        panels[k].classList.toggle("active", k === name);
-      }});
+      switchTab(btn.getAttribute("data-tab"));
     }});
   }});
 
+  var projectFilterSetter = null;
+  function jumpToScope(scopeId) {{
+    switchTab("rules");
+    if (scopeId !== "global" && projectFilterSetter) {{
+      projectFilterSetter("all");
+    }}
+    var targetCard = document.getElementById("scope-card-" + scopeId);
+    if (targetCard) {{
+      targetCard.scrollIntoView({{ behavior: "smooth", block: "center" }});
+      targetCard.classList.add("card-pulse");
+      window.setTimeout(function () {{
+        targetCard.classList.remove("card-pulse");
+      }}, 1600);
+    }}
+  }}
+
+  // Warnings banner
+  var bannerHost = document.getElementById("warnings-banner");
+  var locWarnings = data.localized_warnings && data.localized_warnings.length
+    ? data.localized_warnings
+    : data.warnings.map(function (w) {{ return {{ raw: w, title: "诊断提示", body: w, suggestion: "", scope: null }}; }});
+
+  if (!locWarnings.length) {{
+    bannerHost.appendChild(el("div", "banner banner-ok", "全部诊断检查通过（0 告警）"));
+  }} else {{
+    var b = el("div", "banner banner-warn");
+    b.appendChild(el("div", "banner-title", "诊断告警（" + locWarnings.length + " 项需关注）"));
+    var wList = el("div", "warn-list");
+    locWarnings.forEach(function (w) {{
+      var item = el("div", "warn-item");
+      var textWrap = el("div");
+      textWrap.appendChild(el("div", "warn-title", w.title));
+      textWrap.appendChild(el("div", "warn-sub", w.body + (w.suggestion ? (" " + w.suggestion) : "")));
+      item.appendChild(textWrap);
+      if (w.scope) {{
+        var jumpBtn = el("button", "btn-toggle", "查看 " + w.scope);
+        jumpBtn.type = "button";
+        jumpBtn.addEventListener("click", function () {{
+          jumpToScope(w.scope);
+        }});
+        item.appendChild(jumpBtn);
+      }}
+      wList.appendChild(item);
+    }});
+    b.appendChild(wList);
+    bannerHost.appendChild(b);
+  }}
+
   // Panel 1: Rules & Scopes
-  function buildBudgetBar(label, current, limit) {{
+  function buildSingleBudgetBar(label, current, limit) {{
     var box = el("div", "budget-box");
     var row = el("div", "budget-row");
     row.appendChild(el("span", "", label));
-    var pct = limit > 0 ? Math.min(100, Math.round((current / limit) * 100)) : 0;
-    row.appendChild(el("strong", "mono", current.toLocaleString() + " / " + limit.toLocaleString() + " B (" + Math.round((current / limit) * 100) + "%)"));
+    var pctText = fmtPct(current, limit);
+    var stat = el("strong", "mono", fmtKB(current) + " / " + fmtKB(limit) + " (" + pctText + ")");
+    stat.title = current.toLocaleString() + " / " + limit.toLocaleString() + " B";
+    row.appendChild(stat);
     box.appendChild(row);
     var track = el("div", "bar-track");
+    var pct = limit > 0 ? Math.min(100, (current / limit) * 100) : 0;
     var fillClass = current > limit ? "bar-fill bar-danger" : (current >= limit * 0.8 ? "bar-fill bar-warn" : "bar-fill bar-ok");
     var fill = el("div", fillClass);
-    fill.style.width = pct + "%";
+    fill.style.width = pct.toFixed(1) + "%";
     track.appendChild(fill);
     box.appendChild(track);
     return box;
   }}
 
+  function buildCodexStackedBar(sc) {{
+    var r = sc.rule;
+    var limit = r.codex_limit;
+    var total = r.codex_chain_bytes;
+    var box = el("div", "budget-box");
+    var row = el("div", "budget-row");
+    row.appendChild(el("span", "", "Codex 叠加加载体积：" + r.codex_chain_label + "（上限 32 KB）"));
+    var stat = el("strong", "mono", fmtKB(total) + " / " + fmtKB(limit) + " (" + fmtPct(total, limit) + ")");
+    stat.title = total.toLocaleString() + " / " + limit.toLocaleString() + " B";
+    row.appendChild(stat);
+    box.appendChild(row);
+
+    var track = el("div", "bar-track");
+    if (sc.is_global) {{
+      var pct = limit > 0 ? Math.min(100, (total / limit) * 100) : 0;
+      var fillClass = total > limit ? "bar-fill bar-danger" : (total >= limit * 0.8 ? "bar-fill bar-warn" : "bar-fill bar-global");
+      var gFill = el("div", fillClass);
+      gFill.style.width = pct.toFixed(1) + "%";
+      track.appendChild(gFill);
+      box.appendChild(track);
+    }} else {{
+      var baseBytes = (r.global_bytes || 0) + (r.ancestors_bytes || 0);
+      var projBytes = r.bytes || 0;
+      var basePct = limit > 0 ? Math.min(100, (baseBytes / limit) * 100) : 0;
+      var remainPct = Math.max(0, 100 - basePct);
+      var projPct = limit > 0 ? Math.min(remainPct, (projBytes / limit) * 100) : 0;
+
+      var seg1 = el("div", "bar-fill bar-global");
+      seg1.style.width = basePct.toFixed(1) + "%";
+      seg1.title = "全局基线" + (r.ancestors_bytes ? " + 祖先" : "") + ": " + fmtKB(baseBytes) + " (" + baseBytes.toLocaleString() + " B)";
+      track.appendChild(seg1);
+
+      if (projBytes > 0) {{
+        var seg2Class = total > limit ? "bar-fill bar-danger" : (total >= limit * 0.8 ? "bar-fill bar-warn" : "bar-fill bar-proj");
+        var seg2 = el("div", seg2Class);
+        seg2.style.width = projPct.toFixed(1) + "%";
+        seg2.title = "本项目规则: " + fmtKB(projBytes) + " (" + projBytes.toLocaleString() + " B)";
+        track.appendChild(seg2);
+      }}
+      box.appendChild(track);
+
+      var legend = el("div", "stack-legend");
+      var l1 = el("span");
+      var d1 = el("span", "dot");
+      d1.style.background = "#1e40af";
+      l1.appendChild(d1);
+      l1.appendChild(document.createTextNode("全局基线 " + fmtKB(baseBytes)));
+      legend.appendChild(l1);
+
+      var l2 = el("span");
+      var d2 = el("span", "dot");
+      d2.style.background = total > limit ? "#dc2626" : (total >= limit * 0.8 ? "#d97706" : "#60a5fa");
+      l2.appendChild(d2);
+      l2.appendChild(document.createTextNode("本项目 " + fmtKB(projBytes)));
+      legend.appendChild(l2);
+      box.appendChild(legend);
+    }}
+    return box;
+  }}
+
+  function buildScopeCard(sc) {{
+    var cardClass = "card" + (sc.is_global ? " card-global" : "") + (!sc.is_global && sc.has_issue ? " card-issue" : "");
+    var card = el("div", cardClass);
+    card.id = "scope-card-" + sc.id;
+
+    var head = el("div", "scope-head");
+    var left = el("div");
+    left.appendChild(el("div", "scope-title", sc.label));
+    left.appendChild(el("div", "scope-path", sc.path));
+    head.appendChild(left);
+
+    var pills = el("div", "pills");
+    var totalFiles = sc.sync.up_to_date + sc.sync.pending_update + sc.sync.missing + sc.sync.drift;
+    var issues = sc.sync.pending_update + sc.sync.missing + sc.sync.drift;
+    if (issues === 0) {{
+      var syncedPill = el("span", "pill pill-ok", "已同步 · " + totalFiles + " 个分发文件");
+      syncedPill.title = "包含规则文件及已装配 Skill 内的全部文件在各工具目录的副本";
+      pills.appendChild(syncedPill);
+    }} else {{
+      pills.appendChild(el("span", "pill pill-ok", "已同步 " + sc.sync.up_to_date));
+      if (sc.sync.pending_update > 0) pills.appendChild(el("span", "pill pill-info", "待更新 " + sc.sync.pending_update));
+      if (sc.sync.missing > 0) pills.appendChild(el("span", "pill pill-warn", "缺失 " + sc.sync.missing));
+      if (sc.sync.drift > 0) pills.appendChild(el("span", "pill pill-danger", "本地冲突 " + sc.sync.drift));
+    }}
+    if (sc.skills_count > 0) pills.appendChild(el("span", "pill pill-muted", "Skills " + sc.skills_count));
+    if (sc.agents_count > 0) pills.appendChild(el("span", "pill pill-muted", "Agents " + sc.agents_count));
+    head.appendChild(pills);
+    card.appendChild(head);
+
+    var budgets = el("div", "budget-grid");
+    if (sc.rule.exists) {{
+      budgets.appendChild(buildSingleBudgetBar("Antigravity 单文件体积（越低越稳，上限 24 KB）", sc.rule.bytes, sc.rule.antigravity_limit));
+    }} else {{
+      var noRuleBox = el("div", "budget-box");
+      noRuleBox.appendChild(el("div", "budget-note", "未配置项目级规则文件（当前仅加载全局规则 " + fmtKB(sc.rule.global_bytes || 0) + "）"));
+      budgets.appendChild(noRuleBox);
+    }}
+    budgets.appendChild(buildCodexStackedBar(sc));
+    card.appendChild(budgets);
+
+    if (sc.skills.length > 0) {{
+      var skillWrap = el("div", "mount-list");
+      skillWrap.appendChild(el("span", "pill pill-muted", "已装配 Skills (" + sc.skills.length + "):"));
+      var collapsedLimit = 6;
+      var expandedSkills = false;
+      var extraNodes = [];
+      sc.skills.forEach(function (sk, idx) {{
+        var txt = sk.local ? (sk.target_name + " (local)") : (sk.aliased ? (sk.source + " -> " + sk.target_name) : sk.source);
+        var p = el("span", sk.local ? "pill pill-info" : "pill pill-ok", txt);
+        if (idx >= collapsedLimit) {{
+          p.style.display = "none";
+          extraNodes.push(p);
+        }}
+        skillWrap.appendChild(p);
+      }});
+      if (extraNodes.length > 0) {{
+        var moreBtn = el("button", "btn-toggle", "+" + extraNodes.length + " 个（展开）");
+        moreBtn.type = "button";
+        moreBtn.addEventListener("click", function () {{
+          expandedSkills = !expandedSkills;
+          extraNodes.forEach(function (n) {{
+            n.style.display = expandedSkills ? "inline-flex" : "none";
+          }});
+          moreBtn.textContent = expandedSkills ? "收起" : ("+" + extraNodes.length + " 个（展开）");
+        }});
+        skillWrap.appendChild(moreBtn);
+      }}
+      card.appendChild(skillWrap);
+    }}
+
+    var ruleLine = el("div", "meta-line");
+    var ruleDesc = sc.rule.rel
+      ? ("规则文件：" + sc.rule.rel + (sc.rule.exists ? (" (" + fmtKB(sc.rule.bytes) + " · " + sc.rule.bytes.toLocaleString() + " B)") : (sc.rule.unsafe_symlink ? " (越界符号链接，已跳过读取)" : " (未创建)")))
+      : "未配置 rules 文件";
+    ruleLine.appendChild(el("span", "", ruleDesc));
+
+    if (sc.rule.exists) {{
+      var btn = el("button", "btn-toggle", "展开规则全文");
+      btn.type = "button";
+      var pre = el("pre", "rule-preview", sc.rule.text);
+      pre.style.display = "none";
+      btn.addEventListener("click", function () {{
+        var open = pre.style.display === "none";
+        pre.style.display = open ? "block" : "none";
+        btn.textContent = open ? "收起规则全文" : "展开规则全文";
+      }});
+      ruleLine.appendChild(btn);
+      card.appendChild(ruleLine);
+      card.appendChild(pre);
+    }} else {{
+      card.appendChild(ruleLine);
+    }}
+    return card;
+  }}
+
   function renderRulesPanel() {{
     var host = panels.rules;
     clear(host);
+
+    host.appendChild(el("div", "section-note", "说明：三家均加载「全局 + 当前项目」规则；Antigravity 限制单文件 ≤ 24 KB，Codex 限制叠加总和 ≤ 32 KB，Claude Code 无固定字节截断上限。"));
+
+    var globalScope = null;
+    var projectScopes = [];
     data.scopes.forEach(function (sc) {{
-      var card = el("div", "card");
-      var head = el("div", "scope-head");
-      var left = el("div");
-      left.appendChild(el("div", "scope-title", sc.label));
-      left.appendChild(el("div", "scope-path", sc.path));
-      head.appendChild(left);
-
-      var pills = el("div", "pills");
-      pills.appendChild(el("span", "pill pill-ok", "一致 " + sc.sync.up_to_date));
-      if (sc.sync.pending_update > 0) pills.appendChild(el("span", "pill pill-info", "待更新 " + sc.sync.pending_update));
-      if (sc.sync.missing > 0) pills.appendChild(el("span", "pill pill-warn", "缺失 " + sc.sync.missing));
-      if (sc.sync.drift > 0) pills.appendChild(el("span", "pill pill-danger", "漂移 " + sc.sync.drift));
-      pills.appendChild(el("span", "pill pill-muted", "Skills " + sc.skills_count));
-      pills.appendChild(el("span", "pill pill-muted", "Agents " + sc.agents_count));
-      head.appendChild(pills);
-      card.appendChild(head);
-
-      var budgets = el("div", "budget-grid");
-      budgets.appendChild(buildBudgetBar("Antigravity 单文件上限", sc.rule.bytes, sc.rule.antigravity_limit));
-      budgets.appendChild(buildBudgetBar("Codex 合并链预算 (" + sc.rule.codex_chain_label + ")", sc.rule.codex_chain_bytes, sc.rule.codex_limit));
-      card.appendChild(budgets);
-
-      if (sc.skills.length > 0) {{
-        var skillWrap = el("div", "mount-list");
-        skillWrap.appendChild(el("span", "pill pill-muted", "已装配 Skills:"));
-        sc.skills.forEach(function (sk) {{
-          var txt = sk.local ? (sk.target_name + " (local)") : (sk.aliased ? (sk.source + " -> " + sk.target_name) : sk.source);
-          skillWrap.appendChild(el("span", sk.local ? "pill pill-info" : "pill pill-ok", txt));
-        }});
-        card.appendChild(skillWrap);
-      }}
-
-      var ruleLine = el("div", "meta-line");
-      var ruleDesc = sc.rule.rel ? ("规则文件：" + sc.rule.rel + (sc.rule.exists ? (" (" + sc.rule.bytes + " B)") : (sc.rule.unsafe_symlink ? " (越界符号链接，已跳过读取)" : " (文件缺失)"))) : "未配置 rules 文件";
-      ruleLine.appendChild(el("span", "", ruleDesc));
-
-      if (sc.rule.exists) {{
-        var btn = el("button", "btn-toggle", "展开规则全文");
-        btn.type = "button";
-        var pre = el("pre", "rule-preview", sc.rule.text);
-        pre.style.display = "none";
-        btn.addEventListener("click", function () {{
-          var open = pre.style.display === "none";
-          pre.style.display = open ? "block" : "none";
-          btn.textContent = open ? "收起规则全文" : "展开规则全文";
-        }});
-        ruleLine.appendChild(btn);
-        card.appendChild(ruleLine);
-        card.appendChild(pre);
-      }} else {{
-        card.appendChild(ruleLine);
-      }}
-
-      host.appendChild(card);
+      if (sc.is_global) globalScope = sc;
+      else projectScopes.push(sc);
     }});
+
+    projectScopes.sort(function (a, b) {{
+      if (a.has_issue !== b.has_issue) return a.has_issue ? -1 : 1;
+      return a.id.toLowerCase().localeCompare(b.id.toLowerCase());
+    }});
+
+    if (globalScope) {{
+      var gHead = el("div", "section-header");
+      var gTitle = el("h2", "section-title", "全局基线（Global）");
+      gTitle.appendChild(el("span", "section-sub-text", "对所有目录和会话默认生效"));
+      gHead.appendChild(gTitle);
+      host.appendChild(gHead);
+      host.appendChild(buildScopeCard(globalScope));
+    }}
+
+    var pHead = el("div", "section-header");
+    var pTitle = el("h2", "section-title", "项目目录（Projects，共 " + projectScopes.length + " 个）");
+    pTitle.appendChild(el("span", "section-sub-text", "有告警/异常的项目自动置顶"));
+    pHead.appendChild(pTitle);
+
+    var pFilterGroup = el("div", "chip-group");
+    var projFilter = "all";
+    var projChips = Object.create(null);
+    var pListHost = el("div");
+
+    function setProjFilter(nextFilter) {{
+      projFilter = nextFilter;
+      Object.keys(projChips).forEach(function (k) {{
+        projChips[k].classList.toggle("active", k === projFilter);
+      }});
+      drawProjects();
+    }}
+    projectFilterSetter = setProjFilter;
+
+    [["all", "全部"], ["issue", "有告警/异常"], ["no-rule", "无独立规则"]].forEach(function (pair) {{
+      var c = el("button", "chip" + (pair[0] === "all" ? " active" : ""), pair[1]);
+      c.type = "button";
+      c.addEventListener("click", function () {{ setProjFilter(pair[0]); }});
+      projChips[pair[0]] = c;
+      pFilterGroup.appendChild(c);
+    }});
+    pHead.appendChild(pFilterGroup);
+    host.appendChild(pHead);
+    host.appendChild(pListHost);
+
+    function drawProjects() {{
+      clear(pListHost);
+      var filtered = projectScopes.filter(function (sc) {{
+        if (projFilter === "issue") return sc.has_issue;
+        if (projFilter === "no-rule") return !sc.rule.exists;
+        return true;
+      }});
+      if (!filtered.length) {{
+        pListHost.appendChild(el("div", "empty-state", "当前筛选条件下没有匹配的项目目录。"));
+        return;
+      }}
+      filtered.forEach(function (sc) {{
+        pListHost.appendChild(buildScopeCard(sc));
+      }});
+    }}
+    drawProjects();
   }}
 
   // Panel 2: Skills Matrix
@@ -1395,13 +2007,14 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
       query: "",
       filter: "all",
       scope: "all",
-      expanded: {{}}
+      allExpanded: false,
+      expanded: Object.create(null)
     }};
 
     var toolbar = el("div", "toolbar");
     var searchInput = el("input", "input");
     searchInput.type = "search";
-    searchInput.placeholder = "搜索 Skill 名称或简介...";
+    searchInput.placeholder = "搜索 Skill 名称、别名或简介...";
     toolbar.appendChild(searchInput);
 
     var chipGroup = el("div", "chip-group");
@@ -1410,7 +2023,7 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
       ["mounted", "已装配"],
       ["standby", "备用未装配"]
     ];
-    var chipButtons = {{}};
+    var chipButtons = Object.create(null);
     chipDefs.forEach(function (pair) {{
       var c = el("button", "chip" + (pair[0] === "all" ? " active" : ""), pair[1]);
       c.type = "button";
@@ -1429,15 +2042,29 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     var scopeSelect = el("select", "input");
     scopeSelect.appendChild(el("option", "", "全部作用域")).value = "all";
     data.scope_names.forEach(function (sn) {{
-      var opt = el("option", "", sn);
+      var opt = el("option", "", sn === "global" ? "全局生效 (global)" : sn);
       opt.value = sn;
       scopeSelect.appendChild(opt);
     }});
     toolbar.appendChild(scopeSelect);
 
+    var expandAllBtn = el("button", "btn-toggle", "展开全部简介");
+    expandAllBtn.type = "button";
+    expandAllBtn.addEventListener("click", function () {{
+      state.allExpanded = !state.allExpanded;
+      data.skills.forEach(function (sk) {{
+        state.expanded[sk.name] = state.allExpanded;
+      }});
+      expandAllBtn.textContent = state.allExpanded ? "收起全部简介" : "展开全部简介";
+      drawTable();
+    }});
+    toolbar.appendChild(expandAllBtn);
+
     var countBadge = el("span", "badge", "");
     toolbar.appendChild(countBadge);
     host.appendChild(toolbar);
+
+    host.appendChild(el("div", "legend-bar", "✅ 公共库装配 · ✅ → 别名 · 🔹 目录局部定义 · · 继承自全局 · — 未装配 · 点击行展开简介"));
 
     var tableWrap = el("div", "table-wrap");
     host.appendChild(tableWrap);
@@ -1457,11 +2084,12 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
         if (state.filter === "mounted" && !sk.mounted) return false;
         if (state.filter === "standby" && sk.mounted) return false;
         if (state.scope !== "all") {{
-          var cell = sk.cells[state.scope] || [];
+          var cell = hasOwn(sk.cells, state.scope) ? sk.cells[state.scope] : [];
           if (cell.length === 0) return false;
         }}
         if (state.query) {{
-          var hay = (sk.name + " " + sk.summary + " " + sk.description).toLowerCase();
+          var aliasNames = (sk.mounted_in || []).map(function (m) {{ return m.target_name; }}).join(" ");
+          var hay = (sk.name + " " + aliasNames + " " + sk.summary + " " + sk.description).toLowerCase();
           if (hay.indexOf(state.query) === -1) return false;
         }}
         return true;
@@ -1470,49 +2098,65 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
       countBadge.textContent = "显示 " + filtered.length + " / " + data.skills.length;
 
       if (!filtered.length) {{
-        var empty = el("div", "empty-state", "没有匹配的 Skill。");
-        tableWrap.appendChild(empty);
+        tableWrap.appendChild(el("div", "empty-state", "没有匹配的 Skill。"));
         return;
       }}
 
       var table = el("table");
       var thead = el("thead");
       var hrow = el("tr");
-      hrow.appendChild(el("th", "sticky-col", "Skill / 简介"));
+      hrow.appendChild(el("th", "sticky-col", "Skill（点击展开简介）"));
       data.scope_names.forEach(function (sn) {{
-        var th = el("th", "cell-center", sn);
-        hrow.appendChild(th);
+        if (sn === "global") {{
+          var gth = el("th", "cell-center col-global", "全局生效");
+          gth.title = "global：对所有目录和会话默认生效";
+          hrow.appendChild(gth);
+        }} else {{
+          var pth = el("th", "cell-center proj-col", sn);
+          pth.title = sn;
+          hrow.appendChild(pth);
+        }}
       }});
+      hrow.appendChild(el("th", "col-summary", "装配数"));
       thead.appendChild(hrow);
       table.appendChild(thead);
 
       var tbody = el("tbody");
       filtered.forEach(function (sk) {{
+        var isExpanded = Boolean(state.expanded[sk.name]);
         var tr = el("tr", "skill-row");
         var firstTd = el("td", "sticky-col");
-        var nameLine = el("div");
-        nameLine.appendChild(el("span", "skill-name", sk.name));
+        var mainLine = el("div", "skill-cell-main");
+        var nameLeft = el("div");
+        nameLeft.appendChild(el("span", "skill-name", sk.name));
         if (sk.origin === "local") {{
-          nameLine.appendChild(el("span", "pill pill-info", " local"));
+          nameLeft.appendChild(el("span", "pill pill-info", " local"));
         }}
-        firstTd.appendChild(nameLine);
-        if (sk.summary) {{
-          firstTd.appendChild(el("div", "skill-desc", sk.summary));
-        }}
+        mainLine.appendChild(nameLeft);
+        var hint = el("span", "skill-toggle-hint", isExpanded ? "▾ 收起" : "▸ 简介");
+        mainLine.appendChild(hint);
+        firstTd.appendChild(mainLine);
         tr.appendChild(firstTd);
 
         data.scope_names.forEach(function (sn) {{
-          var td = el("td", "cell-center");
-          var items = sk.cells[sn] || [];
+          var tdClass = "cell-center" + (sn === "global" ? " col-global" : "");
+          var td = el("td", tdClass);
+          var items = hasOwn(sk.cells, sn) ? sk.cells[sn] : [];
           if (!items.length) {{
-            td.appendChild(el("span", "text-muted", "—"));
+            if (sn !== "global" && sk.inherited_from_global) {{
+              var dot = el("span", "inherit-dot", "·");
+              dot.title = "继承自全局，对所有目录默认生效";
+              td.appendChild(dot);
+            }} else {{
+              td.appendChild(el("span", "dash-muted", "—"));
+            }}
           }} else {{
             items.forEach(function (it, idx) {{
               if (idx > 0) td.appendChild(document.createTextNode(" "));
               if (it.type === "local") {{
                 td.appendChild(el("span", "pill pill-info", "🔹 local"));
               }} else if (it.aliased) {{
-                td.appendChild(el("span", "pill pill-ok", "✅ -> " + it.target_name));
+                td.appendChild(el("span", "pill pill-ok", "✅ → " + it.target_name));
               }} else {{
                 td.appendChild(el("span", "pill pill-ok", "✅"));
               }}
@@ -1521,32 +2165,37 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
           tr.appendChild(td);
         }});
 
-        var detailTr = el("tr", "skill-detail");
-        detailTr.style.display = state.expanded[sk.name] ? "table-row" : "none";
-        var detailTd = el("td");
-        detailTd.colSpan = 1 + data.scope_names.length;
-        var detailMeta = el("div");
-        detailMeta.appendChild(el("strong", "", "来源："));
-        detailMeta.appendChild(document.createTextNode(sk.origin === "library" ? "统一库 (skills/)" : "目录局部 (skills_dir)"));
-        detailMeta.appendChild(document.createTextNode(" ｜ "));
-        detailMeta.appendChild(el("strong", "", "文件数："));
-        detailMeta.appendChild(document.createTextNode(String(sk.file_count)));
-        detailTd.appendChild(detailMeta);
+        tbody.appendChild(tr);
 
-        if (sk.description) {{
-          var descP = el("div", "", sk.description);
-          descP.style.marginTop = "6px";
-          descP.style.whiteSpace = "pre-wrap";
-          detailTd.appendChild(descP);
-        }}
+        var summaryTd = el("td", "col-summary", sk.mount_summary || "—");
+        tr.appendChild(summaryTd);
+
+        var detailTr = el("tr", "skill-detail");
+        detailTr.style.display = isExpanded ? "table-row" : "none";
+        var detailTd = el("td");
+        detailTd.colSpan = 2 + data.scope_names.length;
+
+        var metaRow = el("div");
+        metaRow.appendChild(el("strong", "", "真源路径："));
+        metaRow.appendChild(el("code", "", sk.source_path || (sk.origin === "library" ? "skills/" + sk.name + "/" : "局部目录")));
+        metaRow.appendChild(document.createTextNode(" ｜ "));
+        metaRow.appendChild(el("strong", "", "包含文件："));
+        metaRow.appendChild(document.createTextNode("含 " + sk.file_count + " 个文件"));
+        detailTd.appendChild(metaRow);
+
+        var descP = el("div", "", sk.description || "暂无 SKILL.md 简介说明。");
+        descP.style.marginTop = "6px";
+        descP.style.whiteSpace = "pre-wrap";
+        detailTd.appendChild(descP);
 
         var mountList = el("div", "mount-list");
+        mountList.appendChild(el("strong", "", "装配去向："));
         if (!sk.mounted_in.length) {{
           mountList.appendChild(el("span", "pill pill-muted", "未在任何作用域装配（备用）"));
         }} else {{
           sk.mounted_in.forEach(function (m) {{
-            var label = m.scope + (m.target_name !== sk.name ? (" -> " + m.target_name) : "") + (m.origin === "local" ? " (local)" : "");
-            mountList.appendChild(el("span", "pill pill-ok", label));
+            var label = m.scope + (m.target_name !== sk.name ? (" (as " + m.target_name + ")") : "") + (m.origin === "local" ? " [local]" : "");
+            mountList.appendChild(el("span", m.origin === "local" ? "pill pill-info" : "pill pill-ok", label));
           }});
         }}
         detailTd.appendChild(mountList);
@@ -1556,9 +2205,9 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
           var open = detailTr.style.display === "none";
           state.expanded[sk.name] = open;
           detailTr.style.display = open ? "table-row" : "none";
+          hint.textContent = open ? "▾ 收起" : "▸ 简介";
         }});
 
-        tbody.appendChild(tr);
         tbody.appendChild(detailTr);
       }});
       table.appendChild(tbody);
@@ -1575,7 +2224,7 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     if (!data.agents.length) {{
       var empty = el("div", "empty-state");
       empty.appendChild(el("div", "scope-title", "暂无纳管的 Agents 子代理"));
-      var hint = el("p", "", "将 Markdown + YAML frontmatter 定义放入 ~/.onerules/agents/<name>.md，再通过 onerules mount <scope> <name> --kind agent 装配。");
+      var hint = el("p", "", "将 Markdown + YAML frontmatter 定义放入 ~/.onerules/agents/<name>.md，再运行 onerules mount <scope> <name> --kind agent 即可装配到三家工具。");
       hint.style.marginBottom = "0";
       empty.appendChild(hint);
       host.appendChild(empty);
@@ -1588,7 +2237,7 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
       var left = el("div");
       left.appendChild(el("div", "scope-title mono", ag.id + (ag.display_name && ag.display_name !== ag.id ? (" (" + ag.display_name + ")") : "")));
       if (ag.description) {{
-        left.appendChild(el("div", "skill-desc", ag.description));
+        left.appendChild(el("div", "meta-line", ag.description));
       }}
       head.appendChild(left);
 
@@ -1613,7 +2262,7 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     }});
   }}
 
-  // Panel 4: Static Tool Mappings Reference
+  // Panel 4: Mappings & Sync Mechanism
   function renderMappingsPanel() {{
     var host = panels.mappings;
     clear(host);
@@ -1662,18 +2311,36 @@ def render_dashboard_html(vault_dir: Path, manifest: Manifest) -> str:
     ]);
 
     var note = el("div", "card");
-    note.style.marginTop = "14px";
-    note.appendChild(el("div", "banner-title", "安全与同步不变量"));
+    note.style.marginTop = "16px";
+    note.appendChild(el("div", "banner-title", "同步机制与安全保护"));
     var ul = el("ul");
     [
-      "严格单向复制/编译：sync 仅从真源写入目标目录，绝不反向修改 ~/.onerules/。",
-      "别名映射仅在内存中重写 SKILL.md / Agent frontmatter 的 name 字段，真源库保持原样。",
-      "Codex Agent 编译仅转发 frontmatter 中显式声明的 codex.model / codex.model_reasoning_effort，绝不泄漏 Claude 模型名。",
-      "目标保持可写权限；若目标发生本地漂移或存在符号链接/符号链接父目录，默认报 CONFLICT 并跳过。"
+      "严格单向同步：onerules sync 只从 ~/.onerules/ 单向写入三家工具目录，绝不反向改写真源。",
+      "别名映射仅在生成目标文件时于内存中重写 SKILL.md / Agent frontmatter 的 name 字段，真源库保持原样。",
+      "Codex 子代理编译仅转发 frontmatter 中显式设置的 codex.model / codex.model_reasoning_effort，不会把 Claude 模型名写入 .toml。",
+      "目标文件保持普通可写权限；如果目标在同步后被本地修改，或存在符号链接 / 符号链接父目录，默认报 CONFLICT 并跳过，由你检查后再决定。"
     ].forEach(function (txt) {{
       ul.appendChild(el("li", "", txt));
     }});
     note.appendChild(ul);
+
+    var cliTitle = el("div", "banner-title", "常用命令速查");
+    cliTitle.style.marginTop = "14px";
+    note.appendChild(cliTitle);
+    var cliGrid = el("div", "cli-grid");
+    [
+      ["onerules status", "只读检查各目录同步状态、体量上限与嵌套风险"],
+      ["onerules diff", "查看目标目录中与真源存在差异的文件逐行 diff"],
+      ["onerules sync", "执行单向同步并刷新 SKILLS.md（加 --dry-run 预览）"],
+      ["onerules catalog --format html", "重新生成离线只读 HTML 资产装配看板"]
+    ].forEach(function (pair) {{
+      var box = el("div", "cli-item");
+      box.appendChild(el("code", "", pair[0]));
+      box.appendChild(el("div", "", pair[1]));
+      cliGrid.appendChild(box);
+    }});
+    note.appendChild(cliGrid);
+
     host.appendChild(note);
   }}
 

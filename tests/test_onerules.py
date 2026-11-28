@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -28,7 +29,13 @@ from onerules.agents_codec import (
     parse_agent_markdown,
     rewrite_frontmatter_name,
 )
-from onerules.catalog import render_skills_catalog, write_skills_catalog
+from onerules.catalog import (
+    _read_safe_rule_info,
+    render_dashboard_html,
+    render_skills_catalog,
+    write_dashboard_html,
+    write_skills_catalog,
+)
 from onerules.checker import (
     ANTIGRAVITY_RULE_MAX_BYTES,
     CODEX_DOC_MAX_BYTES,
@@ -1971,6 +1978,258 @@ class TestV020LibraryMountAndCatalog(IsolatedEnvTestCase):
             any("bad skill" in w and "Invalid" in w for w in res.warnings),
             msg=res.warnings,
         )
+
+    def test_catalog_html_and_both_formats_offline_and_error_handling(self) -> None:
+        init_vault(self.vault)
+        proj = self.root / "dash_proj"
+        proj.mkdir()
+        add_project(self.vault, proj, name="dash_proj")
+
+        self._create_library_skill(
+            "lib-sk",
+            "---\nname: lib-sk\ndescription: Library skill\n---\nBody\n",
+        )
+        mount_asset(self.vault, "dash_proj", "lib-sk", alias="sk-alias")
+
+        # 1) --format html writes vault/DASHBOARD.html
+        cp_html = self.run_cli("--vault", str(self.vault), "catalog", "--format", "html")
+        self.assertEqual(cp_html.returncode, 0, msg=cp_html.stderr)
+        dash_path = self.vault / "DASHBOARD.html"
+        self.assertTrue(dash_path.is_file())
+        self.assertFalse((self.vault / "SKILLS.md").exists())
+
+        html_text = dash_path.read_text(encoding="utf-8")
+        self.assertTrue(html_text.lstrip().lower().startswith("<!doctype html>"))
+
+        # Verify 100% offline: no external http:// or https:// <script> or <link> tags
+        self.assertIsNone(
+            re.search(r"<script\b[^>]*\bsrc\s*=\s*['\"]?https?://", html_text, re.IGNORECASE)
+        )
+        self.assertIsNone(
+            re.search(r"<link\b[^>]*\bhref\s*=\s*['\"]?https?://", html_text, re.IGNORECASE)
+        )
+        self.assertNotIn("https://", html_text)
+        self.assertNotIn("http://", html_text)
+
+        # 2) --format html --output <custom_path>
+        custom_html = self.root / "custom_dash.html"
+        cp_custom = self.run_cli(
+            "--vault", str(self.vault), "catalog", "--format", "html", "--output", str(custom_html)
+        )
+        self.assertEqual(cp_custom.returncode, 0, msg=cp_custom.stderr)
+        self.assertTrue(custom_html.is_file())
+        self.assertTrue(custom_html.read_text(encoding="utf-8").lstrip().lower().startswith("<!doctype html>"))
+
+        # 3) --format both writes both vault/SKILLS.md and vault/DASHBOARD.html
+        dash_path.unlink()
+        cp_both = self.run_cli("--vault", str(self.vault), "catalog", "--format", "both")
+        self.assertEqual(cp_both.returncode, 0, msg=cp_both.stderr)
+        self.assertTrue((self.vault / "SKILLS.md").is_file())
+        self.assertTrue(dash_path.is_file())
+
+        # 4) --format both --output ... exits 1 cleanly
+        cp_both_out = self.run_cli(
+            "--vault", str(self.vault), "catalog", "--format", "both", "--output", str(custom_html)
+        )
+        self.assertEqual(cp_both_out.returncode, 1)
+        self.assertIn("Error:", cp_both_out.stderr)
+        self.assertNotIn("Traceback", cp_both_out.stderr)
+
+        # 5) --format html --output <existing_dir> exits 1 cleanly with no stray temp files
+        existing_dir = self.root / "html_dir"
+        existing_dir.mkdir()
+        cp_dir = self.run_cli(
+            "--vault", str(self.vault), "catalog", "--format", "html", "--output", str(existing_dir)
+        )
+        self.assertEqual(cp_dir.returncode, 1)
+        self.assertIn("Error:", cp_dir.stderr)
+        self.assertNotIn("Traceback", cp_dir.stderr)
+        self.assertEqual(list(existing_dir.iterdir()), [])
+        with self.assertRaises(ValueError):
+            write_dashboard_html(self.vault, load_manifest(self.vault), output_path=existing_dir)
+
+    def test_dashboard_html_xss_safety_and_embedded_json_accuracy(self) -> None:
+        init_vault(self.vault)
+        proj = self.root / "xss_proj"
+        proj.mkdir()
+        add_project(self.vault, proj, name="xss_proj")
+
+        xss_payload = "</script><img src=x onerror=alert(1)>"
+        rule_text = f"# Project Rule\nDangerous string: {xss_payload}\n"
+        (self.vault / "projects" / "xss_proj" / "AGENTS.md").write_text(rule_text, encoding="utf-8")
+        (self.vault / "global" / "AGENTS.md").write_bytes(b"g" * 1000)
+
+        self._create_library_skill(
+            "steward-progress",
+            f'---\nname: steward-progress\ndescription: "Skill desc {xss_payload}"\n---\nBody\n',
+        )
+        self._create_library_skill(
+            "standby-skill",
+            "---\nname: standby-skill\ndescription: Standby\n---\nBody\n",
+        )
+        self._create_library_agent(
+            "code-auditor",
+            (
+                "---\n"
+                "name: code-auditor\n"
+                f'description: "Agent desc {xss_payload}"\n'
+                "codex:\n"
+                "  model: gpt-5.3-codex\n"
+                "  model_reasoning_effort: high\n"
+                "---\n"
+                "Instructions.\n"
+            ),
+        )
+        mount_asset(self.vault, "xss_proj", "steward-progress", alias="progress")
+        mount_asset(self.vault, "xss_proj", "code-auditor", kind="agent", alias="auditor")
+
+        # Sync global only so xss_proj targets remain missing in sync counts
+        apply_sync(self.vault, load_manifest(self.vault), scope="global", no_catalog=True)
+
+        html_out = render_dashboard_html(self.vault, load_manifest(self.vault))
+
+        # XSS check: raw payload must never appear unescaped in HTML
+        self.assertNotIn("</script><img", html_out)
+        self.assertNotIn("<img src=x", html_out)
+        self.assertNotIn("onerror=alert(1)>", html_out)
+
+        # Extract embedded JSON payload and verify exact uncorrupted fields
+        m = re.search(
+            r'<script id="onerules-data" type="application/json">(.*?)</script>',
+            html_out,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m)
+        assert m is not None
+        data = json.loads(m.group(1))
+
+        # Scope data, rule text, sync counts, and Codex/Antigravity size budgets
+        scopes_by_id = {s["id"]: s for s in data["scopes"]}
+        proj_scope = scopes_by_id["xss_proj"]
+        self.assertEqual(proj_scope["rule"]["text"], rule_text)
+        self.assertEqual(proj_scope["rule"]["bytes"], len(rule_text.encode("utf-8")))
+        self.assertEqual(proj_scope["rule"]["antigravity_limit"], ANTIGRAVITY_RULE_MAX_BYTES)
+        self.assertEqual(proj_scope["rule"]["codex_limit"], CODEX_DOC_MAX_BYTES)
+        self.assertEqual(
+            proj_scope["rule"]["codex_chain_bytes"],
+            1000 + len(rule_text.encode("utf-8")),
+        )
+        self.assertGreater(proj_scope["sync"]["missing"], 0)
+        self.assertEqual(scopes_by_id["global"]["sync"]["up_to_date"], 3)
+
+        # Mounted skills & aliases
+        skills_by_name = {s["name"]: s for s in data["skills"]}
+        self.assertEqual(
+            skills_by_name["steward-progress"]["description"],
+            f"Skill desc {xss_payload}",
+        )
+        self.assertTrue(skills_by_name["steward-progress"]["mounted"])
+        self.assertEqual(
+            skills_by_name["steward-progress"]["cells"]["xss_proj"],
+            [{"type": "mount", "target_name": "progress", "aliased": True}],
+        )
+        self.assertFalse(skills_by_name["standby-skill"]["mounted"])
+
+        # Mounted agents & Codex model metadata
+        agents_by_id = {a["id"]: a for a in data["agents"]}
+        auditor = agents_by_id["code-auditor"]
+        self.assertEqual(auditor["description"], f"Agent desc {xss_payload}")
+        self.assertEqual(auditor["codex_model"], "gpt-5.3-codex")
+        self.assertEqual(auditor["codex_reasoning"], "high")
+        self.assertEqual(
+            auditor["mounts"],
+            [{"scope": "xss_proj", "target_name": "auditor", "aliased": True, "origin": "library"}],
+        )
+
+    def test_dashboard_html_skips_vault_symlink_escapes(self) -> None:
+        init_vault(self.vault)
+        proj = self.root / "symdash"
+        proj.mkdir()
+        add_project(self.vault, proj, name="symdash")
+
+        ext_rule = self.root / "ext_rule.md"
+        ext_rule.write_text("LEAKED_RULE_SECRET\n", encoding="utf-8")
+        ext_skill_dir = self.root / "ext_skill"
+        ext_skill_dir.mkdir()
+        (ext_skill_dir / "SKILL.md").write_text(
+            "---\nname: ext\ndescription: LEAKED_SKILL_DIR_SECRET\n---\nBody\n", encoding="utf-8"
+        )
+        ext_skill_md = self.root / "ext_skill.md"
+        ext_skill_md.write_text(
+            "---\nname: ext2\ndescription: LEAKED_SKILL_MD_SECRET\n---\nBody\n", encoding="utf-8"
+        )
+        ext_agent_md = self.root / "ext_agent.md"
+        ext_agent_md.write_text(
+            "---\nname: extag\ndescription: LEAKED_AGENT_SECRET\n---\nBody\n", encoding="utf-8"
+        )
+
+        # 1) Escaping symlinks in library (skills/ & agents/) are safely skipped by render_dashboard_html
+        (self.vault / "skills" / "escape-skill-dir").symlink_to(ext_skill_dir)
+        escape_skill = self.vault / "skills" / "escape-skill-file"
+        escape_skill.mkdir()
+        (escape_skill / "SKILL.md").symlink_to(ext_skill_md)
+        (self.vault / "agents" / "escape-agent.md").symlink_to(ext_agent_md)
+
+        html_out = render_dashboard_html(self.vault, load_manifest(self.vault))
+        self.assertNotIn("LEAKED_SKILL_DIR_SECRET", html_out)
+        self.assertNotIn("LEAKED_SKILL_MD_SECRET", html_out)
+        self.assertNotIn("LEAKED_AGENT_SECRET", html_out)
+        self.assertNotIn("escape-skill-dir", html_out)
+        self.assertNotIn("escape-agent", html_out)
+
+        # 2) Escaping symlink in local scope agent dir fails cleanly without leaking or writing DASHBOARD.html
+        local_esc_agent = self.vault / "global" / "agents" / "local-escape-agent.md"
+        local_esc_agent.symlink_to(ext_agent_md)
+        cp_ag = self.run_cli("--vault", str(self.vault), "catalog", "--format", "html")
+        self.assertEqual(cp_ag.returncode, 1)
+        self.assertIn("Error:", cp_ag.stderr)
+        self.assertNotIn("LEAKED_AGENT_SECRET", cp_ag.stdout + cp_ag.stderr)
+        self.assertFalse((self.vault / "DASHBOARD.html").exists())
+        local_esc_agent.unlink()
+
+        # 3) Symlinked rule file pointing outside vault: _read_safe_rule_info refuses to read & CLI fails cleanly
+        proj_rule = self.vault / "projects" / "symdash" / "AGENTS.md"
+        proj_rule.unlink()
+        proj_rule.symlink_to(ext_rule)
+        with self.assertRaises(ManifestError):
+            _read_safe_rule_info(
+                self.vault, self.vault.resolve(), "projects/symdash/AGENTS.md", "projects.symdash.rules"
+            )
+        cp_rule = self.run_cli("--vault", str(self.vault), "catalog", "--format", "html")
+        self.assertEqual(cp_rule.returncode, 1)
+        self.assertIn("Error:", cp_rule.stderr)
+        self.assertNotIn("LEAKED_RULE_SECRET", cp_rule.stdout + cp_rule.stderr)
+        self.assertFalse((self.vault / "DASHBOARD.html").exists())
+
+    def test_catalog_html_readonly_invariant_on_vault_and_targets(self) -> None:
+        init_vault(self.vault)
+        proj = self.root / "ro_proj"
+        proj.mkdir()
+        add_project(self.vault, proj, name="ro_proj")
+        self._create_library_skill("ro-sk", "---\nname: ro-sk\ndescription: Read only\n---\nBody\n")
+        self._create_library_agent("ro-ag", "---\nname: ro-ag\ndescription: Read only\n---\nAct.\n")
+        mount_asset(self.vault, "ro_proj", "ro-sk")
+        mount_asset(self.vault, "ro_proj", "ro-ag", kind="agent")
+        apply_sync(self.vault, load_manifest(self.vault), no_catalog=True)
+
+        snap_global = _snapshot_tree(self.vault / "global")
+        snap_projects = _snapshot_tree(self.vault / "projects")
+        snap_skills = _snapshot_tree(self.vault / "skills")
+        snap_agents = _snapshot_tree(self.vault / "agents")
+        snap_target_home = _snapshot_tree(self.home)
+        snap_target_proj = _snapshot_tree(proj)
+
+        cp = self.run_cli("--vault", str(self.vault), "catalog", "--format", "html")
+        self.assertEqual(cp.returncode, 0, msg=cp.stderr)
+        self.assertTrue((self.vault / "DASHBOARD.html").is_file())
+
+        self.assertEqual(_snapshot_tree(self.vault / "global"), snap_global)
+        self.assertEqual(_snapshot_tree(self.vault / "projects"), snap_projects)
+        self.assertEqual(_snapshot_tree(self.vault / "skills"), snap_skills)
+        self.assertEqual(_snapshot_tree(self.vault / "agents"), snap_agents)
+        self.assertEqual(_snapshot_tree(self.home), snap_target_home)
+        self.assertEqual(_snapshot_tree(proj), snap_target_proj)
+
 
 
 

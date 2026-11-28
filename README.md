@@ -197,8 +197,9 @@ onerules unmount my-app old-skill
 onerules sync --dry-run
 onerules sync
 
-# 4. 单独刷新装配总览或查看只读状态与差异
+# 4. 单独刷新装配总览 / 生成离线 HTML 看板 / 查看只读状态与差异
 onerules catalog
+onerules catalog --format html
 onerules status
 onerules diff
 ```
@@ -219,7 +220,7 @@ onerules diff
 | `onerules adopt <dir>` | 从已有项目导入规则/skills/agents 并注册（自动跳过无 `SKILL.md` 的非 skill 目录） | `--name ID`, `--from auto\|agents\|claude`, `--include-skills`, `--include-agents`, `--library`, `--force` |
 | `onerules mount <scope> <name>` | 从统一库挂载 Skill 或 Agent 到指定作用域（支持 `--as` 别名） | `--kind skill\|agent`, `--as ALIAS` |
 | `onerules unmount <scope> <target>` | 从指定作用域卸载已挂载的 Skill 或 Agent | `--kind skill\|agent` |
-| `onerules catalog` | 生成可视化装配总览 `~/.onerules/SKILLS.md` | `--output PATH` |
+| `onerules catalog` | 生成可视化装配总览 `~/.onerules/SKILLS.md` 与/或离线只读 HTML 资产看板 `~/.onerules/DASHBOARD.html` | `--format md\|html\|both`, `--output PATH` |
 | `onerules sync` | 执行单向分发同步并刷新 `SKILLS.md` | `--dry-run`, `--force`, `--prune`, `--scope global\|<id>`, `--no-catalog` |
 | `onerules diff` | 输出与真源存在差异的目标文件 unified diff | `--scope global\|<id>` |
 | `onerules status` | 只读检查各作用域同步状态、规则体积上限及继承冲突风险 | `--scope global\|<id>` |

@@ -9,7 +9,7 @@ from typing import Sequence
 
 from onerules import __version__
 from onerules.agents_codec import AgentCodecError
-from onerules.catalog import write_skills_catalog
+from onerules.catalog import write_dashboard_html, write_skills_catalog
 from onerules.checker import check_status
 from onerules.manifest import ManifestError, load_manifest
 from onerules.paths import expand_user_path, resolve_vault_dir
@@ -165,13 +165,19 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_catalog = subparsers.add_parser(
         "catalog",
-        help="Generate visual Skills assembly catalog (~/.onerules/SKILLS.md).",
+        help="Generate visual Skills catalog (SKILLS.md) and/or offline HTML Asset Dashboard (DASHBOARD.html).",
     )
     _add_vault_arg(p_catalog, suppress_default=True)
     p_catalog.add_argument(
+        "--format",
+        choices=("md", "html", "both"),
+        default="md",
+        help="Output format: 'md' (SKILLS.md), 'html' (DASHBOARD.html), or 'both' (default: md).",
+    )
+    p_catalog.add_argument(
         "--output",
         default=None,
-        help="Custom output Markdown file path (default: <vault>/SKILLS.md).",
+        help="Custom output file path (valid with --format md or --format html).",
     )
 
     return parser
@@ -355,11 +361,25 @@ def _cmd_catalog(vault_dir: Path, args: argparse.Namespace) -> int:
     if args.output is not None:
         if not args.output.strip():
             raise ValueError("Catalog output path must not be empty.")
+        if args.format == "both":
+            raise ValueError(
+                "--output cannot be used with --format both (two output files are generated)."
+            )
         out_path = expand_user_path(args.output)
     else:
         out_path = None
-    written = write_skills_catalog(vault_dir, manifest, output_path=out_path)
-    print(f"Generated Skills catalog -> {written}")
+
+    if args.format == "md":
+        written = write_skills_catalog(vault_dir, manifest, output_path=out_path)
+        print(f"Generated Skills catalog -> {written}")
+    elif args.format == "html":
+        written = write_dashboard_html(vault_dir, manifest, output_path=out_path)
+        print(f"Generated Asset dashboard -> {written}")
+    else:
+        md_path = write_skills_catalog(vault_dir, manifest)
+        html_path = write_dashboard_html(vault_dir, manifest)
+        print(f"Generated Skills catalog -> {md_path}")
+        print(f"Generated Asset dashboard -> {html_path}")
     return 0
 
 

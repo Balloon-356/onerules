@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "onerules"
-version = "0.1.0"
+version = "0.2.0"
 description = "One-way, single-source-of-truth configuration distributor for Claude Code, Codex CLI, and Antigravity."
 readme = "README.md"
 license = { text = "MIT" }

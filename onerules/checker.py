@@ -86,8 +86,11 @@ def check_status(
         p_path = proj.resolved_path()
         proj_paths[pid] = p_path
         proj_git_roots[pid] = find_git_root(p_path) if p_path.exists() else None
-        p_rules_path = resolve_vault_subpath(vault_dir, proj.rules, f"projects.{pid}.rules")
-        proj_rule_bytes[pid] = p_rules_path.stat().st_size if p_rules_path.is_file() else 0
+        if proj.rules is not None:
+            p_rules_path = resolve_vault_subpath(vault_dir, proj.rules, f"projects.{pid}.rules")
+            proj_rule_bytes[pid] = p_rules_path.stat().st_size if p_rules_path.is_file() else 0
+        else:
+            proj_rule_bytes[pid] = 0
 
         if (scope is None or scope == pid) and not p_path.is_dir():
             warnings.append(
@@ -95,12 +98,15 @@ def check_status(
             )
 
     # Rule size checks
-    global_rules_path = resolve_vault_subpath(
-        vault_dir, manifest.global_config.rules, "global.rules"
-    )
-    global_rule_bytes = (
-        global_rules_path.stat().st_size if global_rules_path.is_file() else 0
-    )
+    if manifest.global_config.rules is not None:
+        global_rules_path = resolve_vault_subpath(
+            vault_dir, manifest.global_config.rules, "global.rules"
+        )
+        global_rule_bytes = (
+            global_rules_path.stat().st_size if global_rules_path.is_file() else 0
+        )
+    else:
+        global_rule_bytes = 0
 
     if scope is None or scope == "global":
         if has_antigravity and global_rule_bytes > ANTIGRAVITY_RULE_MAX_BYTES:

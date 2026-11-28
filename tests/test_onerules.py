@@ -26,7 +26,9 @@ from onerules.agents_codec import (
     _parse_yaml_mapping,
     compile_agent_toml,
     parse_agent_markdown,
+    rewrite_frontmatter_name,
 )
+from onerules.catalog import render_skills_catalog, write_skills_catalog
 from onerules.checker import (
     ANTIGRAVITY_RULE_MAX_BYTES,
     CODEX_DOC_MAX_BYTES,
@@ -34,12 +36,14 @@ from onerules.checker import (
     find_git_root,
 )
 from onerules.manifest import (
+    AssetMount,
     ManifestError,
     default_manifest,
     load_manifest,
     parse_manifest,
     resolve_vault_subpath,
     save_manifest,
+    validate_asset_name,
     validate_project_id,
 )
 from onerules.paths import resolve_vault_dir
@@ -54,6 +58,8 @@ from onerules.syncer import (
     detach_project,
     diff_targets,
     init_vault,
+    mount_asset,
+    unmount_asset,
 )
 from onerules.templates import GLOBAL_ONERULES_SNIPPET
 
@@ -1401,6 +1407,571 @@ class TestReviewFixRegressions(IsolatedEnvTestCase):
             any("Skipping non-skill directory without SKILL.md" in w and "synced" in w for w in res_proj.warnings),
             msg=res_proj.warnings,
         )
+
+
+class TestV020LibraryMountAndCatalog(IsolatedEnvTestCase):
+    """Comprehensive tests for v0.2.0 unified library, declarative mounts, aliases, and SKILLS.md catalog."""
+
+    def _create_library_skill(
+        self,
+        name: str,
+        skill_md: str,
+        extra_files: dict[str, tuple[bytes, bool]] | None = None,
+    ) -> Path:
+        skill_dir = self.vault / "skills" / name
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(skill_md, encoding="utf-8")
+        if extra_files:
+            for rel, (data, exe) in extra_files.items():
+                dst = skill_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(data)
+                os.chmod(dst, 0o755 if exe else 0o644)
+        return skill_dir
+
+    def _create_library_agent(self, name: str, agent_md: str) -> Path:
+        agent_path = self.vault / "agents" / f"{name}.md"
+        agent_path.parent.mkdir(parents=True, exist_ok=True)
+        agent_path.write_text(agent_md, encoding="utf-8")
+        return agent_path
+
+    def test_init_creates_library_dirs_and_v01_backward_compat_and_nullable_dirs(self) -> None:
+        init_vault(self.vault)
+        self.assertTrue((self.vault / "skills").is_dir())
+        self.assertTrue((self.vault / "agents").is_dir())
+        manifest = load_manifest(self.vault)
+        self.assertEqual(manifest.skills_library, "skills")
+        self.assertEqual(manifest.agents_library, "agents")
+
+        # v0.1.0 manifest without skills_library / agents_library / skills / agents loads & syncs cleanly
+        proj = self.root / "v01proj"
+        proj.mkdir()
+        (self.vault / "projects" / "v01proj").mkdir(parents=True)
+        (self.vault / "projects" / "v01proj" / "AGENTS.md").write_text("# v0.1\n", encoding="utf-8")
+        v01_raw = {
+            "version": 1,
+            "tools": ["claude", "codex", "antigravity"],
+            "global": {
+                "rules": "global/AGENTS.md",
+                "skills_dir": "global/skills",
+                "agents_dir": "global/agents",
+            },
+            "projects": {
+                "v01proj": {
+                    "path": str(proj),
+                    "rules": "projects/v01proj/AGENTS.md",
+                    "skills_dir": "projects/v01proj/skills",
+                    "agents_dir": "projects/v01proj/agents",
+                }
+            },
+        }
+        (self.vault / "manifest.json").write_text(json.dumps(v01_raw), encoding="utf-8")
+        loaded_v01 = load_manifest(self.vault)
+        self.assertEqual(loaded_v01.skills_library, "skills")
+        self.assertEqual(loaded_v01.global_config.skills, [])
+        res_v01 = apply_sync(self.vault, loaded_v01)
+        self.assertFalse(res_v01.has_conflicts)
+        self.assertEqual((proj / "CLAUDE.md").read_text(encoding="utf-8"), "# v0.1\n")
+
+        # Manifest with optional rules: None, skills_dir: None, agents_dir: None + mount lists
+        self._create_library_skill("lib-skill", "---\nname: lib-skill\ndescription: Lib skill\n---\nBody\n")
+        self._create_library_agent("lib-agent", "---\nname: lib-agent\ndescription: Lib agent\n---\nAct.\n")
+        nullable_raw = {
+            "version": 1,
+            "tools": ["claude", "codex", "antigravity"],
+            "skills_library": "skills",
+            "agents_library": "agents",
+            "global": {
+                "rules": None,
+                "skills_dir": None,
+                "agents_dir": None,
+                "skills": ["lib-skill"],
+                "agents": [{"source": "lib-agent", "as": "helper"}],
+            },
+            "projects": {
+                "v01proj": {
+                    "path": str(proj),
+                    "rules": None,
+                    "skills_dir": None,
+                    "agents_dir": None,
+                    "skills": [{"source": "lib-skill", "as": "proj-lib"}],
+                }
+            },
+        }
+        parsed = parse_manifest(nullable_raw, self.vault)
+        self.assertIsNone(parsed.global_config.rules)
+        self.assertIsNone(parsed.projects["v01proj"].rules)
+        save_manifest(self.vault, parsed)
+
+        res_null = apply_sync(self.vault, load_manifest(self.vault), prune=True)
+        self.assertFalse(res_null.has_conflicts)
+        self.assertEqual(res_null.warnings, [])
+        self.assertTrue((self.home / ".claude" / "skills" / "lib-skill" / "SKILL.md").is_file())
+        self.assertTrue((self.home / ".claude" / "agents" / "helper.md").is_file())
+        self.assertTrue((proj / ".agents" / "skills" / "proj-lib" / "SKILL.md").is_file())
+        report = check_status(self.vault, load_manifest(self.vault))
+        self.assertEqual(report.warnings, [])
+
+    def test_manifest_and_sync_validation_for_mounts_and_collisions(self) -> None:
+        init_vault(self.vault)
+        proj = self.root / "valproj"
+        proj.mkdir()
+        add_project(self.vault, proj, name="valproj")
+
+        # Invalid asset names
+        for bad_name in ("../escape", "a/b", ".hidden", "", "bad name"):
+            with self.assertRaises(ManifestError):
+                validate_asset_name(bad_name)
+
+        base = {
+            "version": 1,
+            "tools": ["claude"],
+            "skills_library": "skills",
+            "agents_library": "agents",
+            "global": {
+                "rules": "global/AGENTS.md",
+                "skills_dir": "global/skills",
+                "agents_dir": "global/agents",
+            },
+            "projects": {},
+        }
+
+        # Invalid mount name in manifest
+        bad_name_raw = json.loads(json.dumps(base))
+        bad_name_raw["global"]["skills"] = ["../escape"]
+        with self.assertRaises(ManifestError):
+            parse_manifest(bad_name_raw, self.vault)
+
+        # Unknown key in mount dict
+        bad_key_raw = json.loads(json.dumps(base))
+        bad_key_raw["global"]["skills"] = [{"source": "foo", "as": "bar", "extra": 1}]
+        with self.assertRaises(ManifestError):
+            parse_manifest(bad_key_raw, self.vault)
+
+        # Missing 'as' in mount dict
+        missing_as_raw = json.loads(json.dumps(base))
+        missing_as_raw["global"]["agents"] = [{"source": "foo"}]
+        with self.assertRaises(ManifestError):
+            parse_manifest(missing_as_raw, self.vault)
+
+        # Duplicate target_name in same scope
+        dup_target_raw = json.loads(json.dumps(base))
+        dup_target_raw["global"]["skills"] = [
+            "progress",
+            {"source": "steward-progress", "as": "progress"},
+        ]
+        with self.assertRaises(ManifestError):
+            parse_manifest(dup_target_raw, self.vault)
+
+        # Missing mounted library source on sync
+        missing_lib_raw = json.loads(json.dumps(base))
+        missing_lib_raw["global"]["skills"] = ["does-not-exist"]
+        m_missing = parse_manifest(missing_lib_raw, self.vault)
+        with self.assertRaises(SyncError):
+            build_sync_plan(self.vault, m_missing)
+        save_manifest(self.vault, m_missing)
+        cp_missing = self.run_cli("--vault", str(self.vault), "sync", "--scope", "global")
+        self.assertEqual(cp_missing.returncode, 1)
+        self.assertIn("Error:", cp_missing.stderr)
+
+        # Collision between mounted library skill and scope-local skills_dir skill with same target_name
+        self._create_library_skill("steward-progress", "---\nname: steward-progress\n---\nLib\n")
+        local_colliding = self.vault / "global" / "skills" / "progress"
+        local_colliding.mkdir(parents=True)
+        (local_colliding / "SKILL.md").write_text("---\nname: progress\n---\nLocal\n", encoding="utf-8")
+
+        collision_raw = json.loads(json.dumps(base))
+        collision_raw["global"]["skills"] = [{"source": "steward-progress", "as": "progress"}]
+        m_collision = parse_manifest(collision_raw, self.vault)
+        with self.assertRaises(SyncError):
+            build_sync_plan(self.vault, m_collision)
+
+    def test_alias_frontmatter_rewriting_and_strict_one_way_invariant(self) -> None:
+        init_vault(self.vault)
+        proj = self.root / "aliasproj"
+        proj.mkdir()
+        add_project(self.vault, proj, name="aliasproj")
+
+        skill_md = (
+            "---\n"
+            "name: steward-progress\n"
+            "description: Track steward progress\n"
+            "---\n"
+            "# Steward Progress\n"
+            "Run scripts/check.sh.\n"
+        )
+        skill_dir = self._create_library_skill(
+            "steward-progress",
+            skill_md,
+            extra_files={"scripts/check.sh": (b"#!/bin/sh\necho ok\n", True)},
+        )
+
+        non_aliased_md = "---\nname:   exact-skill  \ndescription: Exact bytes\n---\nBody.\n"
+        self._create_library_skill("exact-skill", non_aliased_md)
+
+        agent_md = (
+            "---\n"
+            "name: code-auditor\n"
+            "description: Audits code carefully\n"
+            "model: claude-opus-4\n"
+            "codex:\n"
+            "  model: gpt-5.3-codex\n"
+            "---\n"
+            "Audit every diff.\n"
+        )
+        agent_src = self._create_library_agent("code-auditor", agent_md)
+
+        vault_skills_snap = _snapshot_tree(self.vault / "skills")
+        vault_agents_snap = _snapshot_tree(self.vault / "agents")
+
+        manifest = load_manifest(self.vault)
+        manifest.projects["aliasproj"].skills = [
+            AssetMount(source="steward-progress", target_name="progress"),
+            AssetMount(source="exact-skill", target_name="exact-skill"),
+        ]
+        manifest.projects["aliasproj"].agents = [
+            AssetMount(source="code-auditor", target_name="auditor"),
+        ]
+        save_manifest(self.vault, manifest)
+
+        res = apply_sync(self.vault, load_manifest(self.vault), scope="aliasproj")
+        self.assertFalse(res.has_conflicts)
+
+        # Skill alias targets rewritten in memory to name: progress, supporting file copied verbatim with +x
+        for skill_target in (
+            proj / ".claude" / "skills" / "progress",
+            proj / ".agents" / "skills" / "progress",
+        ):
+            written_md = (skill_target / "SKILL.md").read_text(encoding="utf-8")
+            self.assertIn("name: progress\n", written_md)
+            self.assertIn("description: Track steward progress\n", written_md)
+            self.assertNotIn("name: steward-progress", written_md)
+            script = skill_target / "scripts" / "check.sh"
+            self.assertEqual(script.read_bytes(), b"#!/bin/sh\necho ok\n")
+            self.assertTrue(bool(script.stat().st_mode & stat.S_IXUSR))
+
+        # Non-aliased mount copies bytes verbatim
+        self.assertEqual(
+            (proj / ".claude" / "skills" / "exact-skill" / "SKILL.md").read_text(encoding="utf-8"),
+            non_aliased_md,
+        )
+
+        # Agent alias targets: Claude/Antigravity .md has name: auditor; Codex .toml has name = "auditor"
+        for md_dst in (
+            proj / ".claude" / "agents" / "auditor.md",
+            proj / ".agents" / "agents" / "auditor.md",
+        ):
+            txt = md_dst.read_text(encoding="utf-8")
+            self.assertIn("name: auditor\n", txt)
+            self.assertIn("description: Audits code carefully\n", txt)
+            self.assertNotIn("name: code-auditor", txt)
+
+        toml_dst = proj / ".codex" / "agents" / "auditor.toml"
+        toml_text = toml_dst.read_text(encoding="utf-8")
+        self.assertIn('name = "auditor"', toml_text)
+        self.assertIn('model = "gpt-5.3-codex"', toml_text)
+        self.assertNotIn("claude-opus-4", toml_text)
+        if tomllib is not None:
+            parsed_toml = tomllib.loads(toml_text)
+            self.assertEqual(parsed_toml["name"], "auditor")
+            self.assertEqual(parsed_toml["model"], "gpt-5.3-codex")
+            self.assertEqual(parsed_toml["developer_instructions"], "Audit every diff.\n")
+
+        # Strict one-way invariant: vault library files 100% untouched
+        self.assertEqual(_snapshot_tree(self.vault / "skills"), vault_skills_snap)
+        self.assertEqual(_snapshot_tree(self.vault / "agents"), vault_agents_snap)
+        self.assertIn("name: steward-progress\n", (skill_dir / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertIn("name: code-auditor\n", agent_src.read_text(encoding="utf-8"))
+
+        # rewrite_frontmatter_name inserts name if missing from frontmatter
+        no_name_fm = "---\ndescription: Missing name field\n---\nBody\n"
+        inserted = rewrite_frontmatter_name(no_name_fm, "inserted-name")
+        self.assertIn("name: inserted-name\ndescription: Missing name field\n", inserted)
+
+    def test_mount_unmount_cli_and_prune_and_adopt_to_library(self) -> None:
+        init_vault(self.vault)
+        proj = self.root / "cli_proj"
+        proj.mkdir()
+        add_project(self.vault, proj, name="cli_proj")
+
+        self._create_library_skill("steward-progress", "---\nname: steward-progress\ndescription: Steward\n---\nBody\n")
+        self._create_library_agent("code-auditor", "---\nname: code-auditor\ndescription: Auditor\n---\nCheck.\n")
+
+        # Mount skill with --as and agent with --kind agent --as via CLI
+        cp_m1 = self.run_cli(
+            "--vault", str(self.vault), "mount", "cli_proj", "steward-progress", "--as", "progress"
+        )
+        self.assertEqual(cp_m1.returncode, 0, msg=cp_m1.stderr)
+        cp_m2 = self.run_cli(
+            "--vault", str(self.vault), "mount", "cli_proj", "code-auditor", "--kind", "agent", "--as", "auditor"
+        )
+        self.assertEqual(cp_m2.returncode, 0, msg=cp_m2.stderr)
+
+        m = load_manifest(self.vault)
+        self.assertEqual(m.projects["cli_proj"].skills, [AssetMount("steward-progress", "progress")])
+        self.assertEqual(m.projects["cli_proj"].agents, [AssetMount("code-auditor", "auditor")])
+
+        cp_sync1 = self.run_cli("--vault", str(self.vault), "sync", "--scope", "cli_proj")
+        self.assertEqual(cp_sync1.returncode, 0, msg=cp_sync1.stderr)
+        self.assertTrue((proj / ".claude" / "skills" / "progress" / "SKILL.md").is_file())
+        self.assertTrue((proj / ".codex" / "agents" / "auditor.toml").is_file())
+
+        # Locally edit one target copy before unmounting to verify --prune protection
+        edited_claude_skill = proj / ".claude" / "skills" / "progress" / "SKILL.md"
+        edited_claude_skill.write_text("LOCAL EDIT\n", encoding="utf-8")
+
+        cp_u1 = self.run_cli("--vault", str(self.vault), "unmount", "cli_proj", "progress")
+        self.assertEqual(cp_u1.returncode, 0, msg=cp_u1.stderr)
+        cp_u2 = self.run_cli("--vault", str(self.vault), "unmount", "cli_proj", "auditor", "--kind", "agent")
+        self.assertEqual(cp_u2.returncode, 0, msg=cp_u2.stderr)
+
+        cp_prune = self.run_cli("--vault", str(self.vault), "sync", "--prune", "--scope", "cli_proj")
+        self.assertEqual(cp_prune.returncode, 2)  # edited_claude_skill -> PRUNE_CONFLICT
+        self.assertTrue(edited_claude_skill.is_file())
+        self.assertFalse((proj / ".agents" / "skills" / "progress").exists())
+        self.assertFalse((proj / ".codex" / "agents" / "auditor.toml").exists())
+
+        # Now adopt-global --include-skills --library and adopt --include-skills --library deduplicate identical skills
+        identical_skill_md = "---\nname: shared-tool\ndescription: Shared tool\n---\nSame bytes.\n"
+        g_skill = self.home / ".claude" / "skills" / "shared-tool"
+        g_skill.mkdir(parents=True)
+        (g_skill / "SKILL.md").write_text(identical_skill_md, encoding="utf-8")
+        (self.home / "CLAUDE.md").write_text("# Global\n", encoding="utf-8")
+
+        cp_ag = self.run_cli(
+            "--vault", str(self.vault), "adopt-global", "--include-skills", "--library", "--force"
+        )
+        self.assertEqual(cp_ag.returncode, 0, msg=cp_ag.stderr)
+        self.assertTrue((self.vault / "skills" / "shared-tool" / "SKILL.md").is_file())
+        self.assertEqual(
+            load_manifest(self.vault).global_config.skills,
+            [AssetMount("shared-tool", "shared-tool")],
+        )
+
+        # Adopt second project with identical skill -> deduplicated into vault/skills/shared-tool & mounted
+        proj2 = self.root / "proj2"
+        (proj2 / ".agents" / "skills" / "shared-tool").mkdir(parents=True)
+        (proj2 / ".agents" / "skills" / "shared-tool" / "SKILL.md").write_text(
+            identical_skill_md, encoding="utf-8"
+        )
+        (proj2 / "AGENTS.md").write_text("# Proj2\n", encoding="utf-8")
+
+        cp_ap = self.run_cli(
+            "--vault", str(self.vault), "adopt", str(proj2), "--name", "proj2", "--include-skills", "--library"
+        )
+        self.assertEqual(cp_ap.returncode, 0, msg=cp_ap.stderr)
+        self.assertEqual(
+            load_manifest(self.vault).projects["proj2"].skills,
+            [AssetMount("shared-tool", "shared-tool")],
+        )
+
+    def test_visual_catalog_generation_auto_refresh_and_readonly_invariants(self) -> None:
+        init_vault(self.vault)
+        proj_a = self.root / "alpha"
+        proj_b = self.root / "beta"
+        proj_a.mkdir()
+        proj_b.mkdir()
+        add_project(self.vault, proj_a, name="alpha")
+        add_project(self.vault, proj_b, name="beta")
+
+        # Library skills: global-mounted, aliased in alpha, two standby skills
+        self._create_library_skill(
+            "common-lint",
+            "---\nname: common-lint\ndescription: Lints code | checks style\n---\nBody\n",
+        )
+        self._create_library_skill(
+            "steward-progress",
+            "---\nname: steward-progress\ndescription: Steward workflow tracker\n---\nBody\n",
+        )
+        self._create_library_skill(
+            "project-progress",
+            "---\nname: project-progress\ndescription: Standby project progress tracker\n---\nBody\n",
+        )
+        # Scope-local skill in beta
+        local_beta = self.vault / "projects" / "beta" / "skills" / "beta-only"
+        local_beta.mkdir(parents=True)
+        (local_beta / "SKILL.md").write_text(
+            "---\nname: beta-only\ndescription: Local to beta\n---\nBody\n", encoding="utf-8"
+        )
+
+        mount_asset(self.vault, "global", "common-lint")
+        mount_asset(self.vault, "alpha", "steward-progress", alias="progress")
+
+        catalog_path = self.vault / "SKILLS.md"
+        self.assertFalse(catalog_path.exists())
+
+        # status and diff NEVER write SKILLS.md
+        self.assertEqual(self.run_cli("--vault", str(self.vault), "status").returncode, 0)
+        self.assertEqual(self.run_cli("--vault", str(self.vault), "diff").returncode, 0)
+        self.assertFalse(catalog_path.exists())
+
+        # sync --dry-run and sync --no-catalog NEVER write SKILLS.md
+        self.assertEqual(self.run_cli("--vault", str(self.vault), "sync", "--dry-run").returncode, 0)
+        self.assertFalse(catalog_path.exists())
+        self.assertEqual(self.run_cli("--vault", str(self.vault), "sync", "--no-catalog").returncode, 0)
+        self.assertFalse(catalog_path.exists())
+
+        # Normal sync automatically writes vault/SKILLS.md
+        self.assertEqual(self.run_cli("--vault", str(self.vault), "sync").returncode, 0)
+        self.assertTrue(catalog_path.is_file())
+        content = catalog_path.read_text(encoding="utf-8")
+
+        # Check matrix symbols, escaped pipe in description, local marker, assembly list, and standby section
+        self.assertIn("Lints code \\| checks style", content)
+        self.assertIn("| `common-lint` | Lints code \\| checks style | ✅ | — | — |", content)
+        self.assertIn("| `steward-progress` | Steward workflow tracker | — | ✅ (`-> progress`) | — |", content)
+        self.assertIn("| `beta-only` | Local to beta | — | — | 🔹 (local) |", content)
+        self.assertIn("- `steward-progress` -> `progress`", content)
+        self.assertIn("- `beta-only` *(local)*", content)
+        self.assertIn("## 未装配（备用）Skills", content)
+        self.assertIn("- `project-progress`：Standby project progress tracker", content)
+
+        # Unmount steward-progress -> both steward-progress and project-progress appear in standby after catalog cmd
+        unmount_asset(self.vault, "alpha", "progress")
+        custom_out = self.root / "custom_skills.md"
+        cp_cat_custom = self.run_cli(
+            "--vault", str(self.vault), "catalog", "--output", str(custom_out)
+        )
+        self.assertEqual(cp_cat_custom.returncode, 0, msg=cp_cat_custom.stderr)
+        custom_text = custom_out.read_text(encoding="utf-8")
+        self.assertIn("- `steward-progress`：Steward workflow tracker", custom_text)
+        self.assertIn("- `project-progress`：Standby project progress tracker", custom_text)
+
+        # status and diff still never overwrite SKILLS.md after it exists
+        catalog_path.write_text("SENTINEL\n", encoding="utf-8")
+        self.assertEqual(self.run_cli("--vault", str(self.vault), "status").returncode, 0)
+        self.assertEqual(self.run_cli("--vault", str(self.vault), "diff").returncode, 0)
+        self.assertEqual(catalog_path.read_text(encoding="utf-8"), "SENTINEL\n")
+
+        # onerules catalog refreshes vault/SKILLS.md directly
+        self.assertEqual(self.run_cli("--vault", str(self.vault), "catalog").returncode, 0)
+        self.assertIn("# Skills 装配总览（onerules）", catalog_path.read_text(encoding="utf-8"))
+
+    def test_catalog_skips_escaping_symlinks_and_rejects_invalid_output_paths(self) -> None:
+        init_vault(self.vault)
+
+        outside_dir = self.root / "outside_skill"
+        outside_dir.mkdir()
+        (outside_dir / "SKILL.md").write_text(
+            "---\nname: outside\ndescription: LEAKED_DIR_SECRET\n---\nBody\n",
+            encoding="utf-8",
+        )
+        outside_md = self.root / "outside_secret.md"
+        outside_md.write_text(
+            "---\nname: secret\ndescription: LEAKED_FILE_SECRET\n---\nBody\n",
+            encoding="utf-8",
+        )
+
+        # 1) Symlinked skill dir pointing outside vault
+        (self.vault / "skills" / "escape-dir").symlink_to(outside_dir)
+
+        # 2) Real skill dir with symlinked SKILL.md pointing outside vault
+        escape_file_skill = self.vault / "skills" / "escape-file"
+        escape_file_skill.mkdir()
+        (escape_file_skill / "SKILL.md").symlink_to(outside_md)
+
+        # 3) Local symlinked skill dir pointing outside vault
+        (self.vault / "global" / "skills" / "local-escape").symlink_to(outside_dir)
+
+        # Even if escape-file is mounted, catalog must never read outside_md
+        manifest = load_manifest(self.vault)
+        manifest.global_config.skills = [AssetMount("escape-file", "escape-file")]
+        save_manifest(self.vault, manifest)
+
+        rendered = render_skills_catalog(self.vault, load_manifest(self.vault))
+        self.assertNotIn("LEAKED_DIR_SECRET", rendered)
+        self.assertNotIn("LEAKED_FILE_SECRET", rendered)
+        self.assertNotIn("escape-dir", rendered)
+        self.assertNotIn("local-escape", rendered)
+
+        # Invalid catalog --output "" and --output <existing_dir> fail cleanly with exit 1 and no stray temp files
+        cp_empty = self.run_cli("--vault", str(self.vault), "catalog", "--output", "")
+        self.assertEqual(cp_empty.returncode, 1)
+        self.assertIn("Error:", cp_empty.stderr)
+        self.assertNotIn("Traceback", cp_empty.stderr)
+
+        out_dir = self.root / "existing_dir"
+        out_dir.mkdir()
+        cp_dir = self.run_cli("--vault", str(self.vault), "catalog", "--output", str(out_dir))
+        self.assertEqual(cp_dir.returncode, 1)
+        self.assertIn("Error:", cp_dir.stderr)
+        self.assertNotIn("Traceback", cp_dir.stderr)
+        self.assertEqual(list(out_dir.iterdir()), [])
+        self.assertEqual([p for p in self.root.iterdir() if p.name.startswith(".")], [])
+
+    def test_rewrite_frontmatter_name_quoted_keys_and_block_scalar_with_comment(self) -> None:
+        double_quoted = '---\n"name": old-name\ndescription: Keep me\n---\nBody\n'
+        res_dq = rewrite_frontmatter_name(double_quoted, "new-name")
+        self.assertEqual(res_dq.count("name:"), 1)
+        self.assertIn("name: new-name\n", res_dq)
+        self.assertNotIn("old-name", res_dq)
+
+        single_quoted = "---\n'name': old-name\ndescription: Keep me\n---\nBody\n"
+        res_sq = rewrite_frontmatter_name(single_quoted, "new-name")
+        self.assertEqual(res_sq.count("name:"), 1)
+        self.assertIn("name: new-name\n", res_sq)
+        self.assertNotIn("old-name", res_sq)
+
+        multiline_comment = (
+            "---\n"
+            "name: | # inline comment\n"
+            "  old-line-1\n"
+            "  old-line-2\n"
+            "description: Keep me\n"
+            "---\n"
+            "Body\n"
+        )
+        res_ml = rewrite_frontmatter_name(multiline_comment, "new-name")
+        self.assertEqual(
+            res_ml,
+            "---\nname: new-name\ndescription: Keep me\n---\nBody\n",
+        )
+
+    def test_adopt_global_library_skips_broken_nonskill_and_invalid_asset_names(self) -> None:
+        init_vault(self.vault)
+        (self.home / "CLAUDE.md").write_text("# Legacy\n", encoding="utf-8")
+
+        skills_root = self.home / ".claude" / "skills"
+        skills_root.mkdir(parents=True)
+
+        # 1) Non-skill directory lacking SKILL.md that also contains a broken symlink
+        nonskill_dir = skills_root / "synced"
+        nonskill_dir.mkdir()
+        (nonskill_dir / "broken_link").symlink_to(self.root / "nonexistent_target")
+
+        # 2) Directory with invalid asset name (contains space) even though it has SKILL.md
+        bad_name_dir = skills_root / "bad skill"
+        bad_name_dir.mkdir()
+        (bad_name_dir / "SKILL.md").write_text("---\nname: bad skill\n---\nBody\n", encoding="utf-8")
+
+        # 3) Valid skill directory
+        good_dir = skills_root / "good-skill"
+        good_dir.mkdir()
+        (good_dir / "SKILL.md").write_text("---\nname: good-skill\n---\nBody\n", encoding="utf-8")
+
+        res = adopt_global(
+            self.vault,
+            include_skills=True,
+            force=True,
+            to_library=True,
+        )
+        self.assertEqual(res.imported_skills, ["good-skill"])
+        self.assertTrue((self.vault / "skills" / "good-skill" / "SKILL.md").is_file())
+        self.assertFalse((self.vault / "skills" / "synced").exists())
+        self.assertFalse((self.vault / "skills" / "bad skill").exists())
+        self.assertEqual(
+            load_manifest(self.vault).global_config.skills,
+            [AssetMount("good-skill", "good-skill")],
+        )
+        self.assertTrue(
+            any("Skipping non-skill directory without SKILL.md" in w and "synced" in w for w in res.warnings),
+            msg=res.warnings,
+        )
+        self.assertTrue(
+            any("bad skill" in w and "Invalid" in w for w in res.warnings),
+            msg=res.warnings,
+        )
+
 
 
 if __name__ == "__main__":

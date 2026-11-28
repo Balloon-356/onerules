@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.0] - 2026-11-28
+
+### Added
+- **Unified Skill & Agent Library**: Added top-level `skills/` and `agents/` library directories under `~/.onerules/` (`skills_library` and `agents_library` in `manifest.json`, keeping `version: 1` full backward compatibility with `v0.1.0`).
+- **Declarative Per-Scope Mounting & Aliases**: Both `global` and `projects.<id>` now support declarative `skills` and `agents` mount lists (`"name"` or `{"source": "<name>", "as": "<alias>"}`).
+- **In-Memory Alias Frontmatter Rewriting**: Aliased skills (`SKILL.md`) and aliased agents (`.md` and compiled Codex `.toml`) rewrite `name:` in memory for target files while keeping the vault source untouched.
+- **Mount / Unmount CLI Commands**: Added `onerules mount <scope> <name> [--kind skill|agent] [--as ALIAS]` and `onerules unmount <scope> <target_name> [--kind skill|agent]`.
+- **Library Adoption Flag**: Added `--library` to `adopt-global` and `adopt` to import discovered skills/agents into the unified library (with byte-identical deduplication) and automatically mount them onto the scope in `manifest.json`.
+- **Visual Skill Assembly Catalog (`SKILLS.md`)**: Added `onerules/catalog.py` and `onerules catalog [--output PATH]` to generate a Markdown assembly matrix, per-scope inventory, and unmounted-backup list at `~/.onerules/SKILLS.md` (auto-refreshed after non-dry-run `sync`, unless `--no-catalog` is passed).
+- **Project Design Rules (`AGENTS.md`)**: Added `AGENTS.md` documenting product positioning, architectural invariants, collaborative separation of concerns, and the `v0.3` roadmap.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added

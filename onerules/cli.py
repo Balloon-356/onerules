@@ -9,9 +9,10 @@ from typing import Sequence
 
 from onerules import __version__
 from onerules.agents_codec import AgentCodecError
+from onerules.catalog import write_skills_catalog
 from onerules.checker import check_status
 from onerules.manifest import ManifestError, load_manifest
-from onerules.paths import resolve_vault_dir
+from onerules.paths import expand_user_path, resolve_vault_dir
 from onerules.state import StateError
 from onerules.syncer import (
     SyncError,
@@ -22,6 +23,8 @@ from onerules.syncer import (
     detach_project,
     diff_targets,
     init_vault,
+    mount_asset,
+    unmount_asset,
 )
 
 
@@ -61,6 +64,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_adopt_global.add_argument("--include-skills", action="store_true", help="Also import existing tool skills.")
     p_adopt_global.add_argument("--include-agents", action="store_true", help="Also import existing tool agents.")
     p_adopt_global.add_argument(
+        "--library",
+        action="store_true",
+        help="Import skills/agents into the unified library and mount them onto 'global' in manifest.json.",
+    )
+    p_adopt_global.add_argument(
         "--append-snippet",
         action="store_true",
         help="Append the onerules overview snippet to global/AGENTS.md.",
@@ -88,6 +96,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_adopt.add_argument("--include-skills", action="store_true", help="Also import local project skills.")
     p_adopt.add_argument("--include-agents", action="store_true", help="Also import local project agents.")
+    p_adopt.add_argument(
+        "--library",
+        action="store_true",
+        help="Import skills/agents into the unified library and mount them onto this project in manifest.json.",
+    )
     p_adopt.add_argument("--force", action="store_true", help="Overwrite existing vault project files.")
 
     p_sync = subparsers.add_parser("sync", help="Perform one-way sync from vault to target directories.")
@@ -96,6 +109,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--force", action="store_true", help="Overwrite conflicting targets.")
     p_sync.add_argument("--prune", action="store_true", help="Remove previously managed targets no longer in vault.")
     p_sync.add_argument("--scope", default=None, help="Restrict sync to 'global' or a specific project ID.")
+    p_sync.add_argument(
+        "--no-catalog",
+        action="store_true",
+        help="Skip refreshing ~/.onerules/SKILLS.md after sync.",
+    )
 
     p_diff = subparsers.add_parser("diff", help="Show unified diffs for targets that differ from the vault.")
     _add_vault_arg(p_diff, suppress_default=True)
@@ -110,6 +128,51 @@ def build_parser() -> argparse.ArgumentParser:
     p_detach.add_argument("project_id", help="Registered project ID to detach.")
     p_detach.add_argument("--clean", action="store_true", help="Remove unmodified managed copies tracked in .state.json.")
     p_detach.add_argument("--force", action="store_true", help="With --clean, also remove locally modified copies.")
+
+    p_mount = subparsers.add_parser(
+        "mount",
+        help="Mount a skill or agent from the unified vault library onto a scope.",
+    )
+    _add_vault_arg(p_mount, suppress_default=True)
+    p_mount.add_argument("scope", help="Target scope ('global' or registered project ID).")
+    p_mount.add_argument("name", help="Source asset name in the vault library.")
+    p_mount.add_argument(
+        "--kind",
+        choices=("skill", "agent"),
+        default="skill",
+        help="Asset kind (default: skill).",
+    )
+    p_mount.add_argument(
+        "--as",
+        dest="alias",
+        default=None,
+        help="Optional target alias name in the destination directory.",
+    )
+
+    p_unmount = subparsers.add_parser(
+        "unmount",
+        help="Unmount a library skill or agent from a scope in manifest.json.",
+    )
+    _add_vault_arg(p_unmount, suppress_default=True)
+    p_unmount.add_argument("scope", help="Target scope ('global' or registered project ID).")
+    p_unmount.add_argument("target_name", help="Mounted target name (or alias) to remove.")
+    p_unmount.add_argument(
+        "--kind",
+        choices=("skill", "agent"),
+        default="skill",
+        help="Asset kind (default: skill).",
+    )
+
+    p_catalog = subparsers.add_parser(
+        "catalog",
+        help="Generate visual Skills assembly catalog (~/.onerules/SKILLS.md).",
+    )
+    _add_vault_arg(p_catalog, suppress_default=True)
+    p_catalog.add_argument(
+        "--output",
+        default=None,
+        help="Custom output Markdown file path (default: <vault>/SKILLS.md).",
+    )
 
     return parser
 
@@ -140,6 +203,7 @@ def _cmd_adopt_global(vault_dir: Path, args: argparse.Namespace) -> int:
         append_snippet=args.append_snippet,
         remove_legacy=args.remove_legacy,
         force=args.force,
+        to_library=args.library,
     )
     if res.backup_dir is not None:
         print(f"Backup saved to {res.backup_dir}")
@@ -165,6 +229,7 @@ def _cmd_adopt(vault_dir: Path, args: argparse.Namespace) -> int:
         include_skills=args.include_skills,
         include_agents=args.include_agents,
         force=args.force,
+        to_library=args.library,
     )
     print(f"Adopted '{res.project_id}' ({res.project_path}) from {res.source_used}")
     print(f"Backup saved to {res.backup_dir}")
@@ -186,6 +251,7 @@ def _cmd_sync(vault_dir: Path, args: argparse.Namespace) -> int:
         dry_run=args.dry_run,
         force=args.force,
         prune=args.prune,
+        no_catalog=args.no_catalog,
     )
     prefix = "[dry-run] " if res.dry_run else ""
     for rec in res.records:
@@ -257,6 +323,46 @@ def _cmd_detach(vault_dir: Path, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_mount(vault_dir: Path, args: argparse.Namespace) -> int:
+    res = mount_asset(
+        vault_dir,
+        scope=args.scope,
+        source_name=args.name,
+        kind=args.kind,
+        alias=args.alias,
+    )
+    alias_note = f" as '{res.target_name}'" if res.target_name != res.source else ""
+    print(f"Mounted {res.kind} '{res.source}'{alias_note} onto scope '{res.scope}'.")
+    print(f"Run 'onerules sync --scope {res.scope}' to apply changes.")
+    return 0
+
+
+def _cmd_unmount(vault_dir: Path, args: argparse.Namespace) -> int:
+    res = unmount_asset(
+        vault_dir,
+        scope=args.scope,
+        target_name=args.target_name,
+        kind=args.kind,
+    )
+    source_note = f" (source: '{res.source}')" if res.source != res.target_name else ""
+    print(f"Unmounted {res.kind} '{res.target_name}'{source_note} from scope '{res.scope}'.")
+    print(f"Run 'onerules sync --prune --scope {res.scope}' to remove synced target copies.")
+    return 0
+
+
+def _cmd_catalog(vault_dir: Path, args: argparse.Namespace) -> int:
+    manifest = load_manifest(vault_dir)
+    if args.output is not None:
+        if not args.output.strip():
+            raise ValueError("Catalog output path must not be empty.")
+        out_path = expand_user_path(args.output)
+    else:
+        out_path = None
+    written = write_skills_catalog(vault_dir, manifest, output_path=out_path)
+    print(f"Generated Skills catalog -> {written}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -279,6 +385,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_status(vault_dir, args)
         if args.command == "detach":
             return _cmd_detach(vault_dir, args)
+        if args.command == "mount":
+            return _cmd_mount(vault_dir, args)
+        if args.command == "unmount":
+            return _cmd_unmount(vault_dir, args)
+        if args.command == "catalog":
+            return _cmd_catalog(vault_dir, args)
         parser.error(f"Unknown command: {args.command}")
         return 1
     except (

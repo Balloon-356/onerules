@@ -112,14 +112,94 @@ def compile_agent_toml(spec: AgentSpec, rel_source: str) -> str:
     return output
 
 
-def compile_agent_file(src_path: Path, rel_source: str) -> bytes:
+def compile_agent_markdown(
+    text: str,
+    fallback_name: str,
+    rel_source: str,
+    name_override: str | None = None,
+) -> bytes:
+    """Compile Markdown agent text into UTF-8 Codex TOML bytes."""
+    spec = parse_agent_markdown(text, fallback_name=fallback_name)
+    if name_override is not None and name_override.strip():
+        spec.name = name_override.strip()
+    return compile_agent_toml(spec, rel_source=rel_source).encode("utf-8")
+
+
+def compile_agent_file(
+    src_path: Path, rel_source: str, name_override: str | None = None
+) -> bytes:
     """Read a Markdown agent file and compile it to UTF-8 Codex TOML bytes."""
     try:
         text = src_path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise AgentCodecError(f"Failed to read agent file {rel_source}: {exc}") from exc
-    spec = parse_agent_markdown(text, fallback_name=src_path.stem)
-    return compile_agent_toml(spec, rel_source=rel_source).encode("utf-8")
+    return compile_agent_markdown(
+        text,
+        fallback_name=src_path.stem,
+        rel_source=rel_source,
+        name_override=name_override,
+    )
+
+
+def rewrite_frontmatter_name(text: str, new_name: str) -> str:
+    """Rewrite or insert top-level `name:` inside existing YAML frontmatter in memory.
+
+    If the document has no YAML frontmatter, returns `text` unchanged.
+    """
+    newline = "\r\n" if "\r\n" in text else "\n"
+    has_bom = text.startswith("\ufeff")
+    body_text = text[1:] if has_bom else text
+    lines = body_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    if not lines or lines[0].rstrip() != "---":
+        return text
+
+    end_idx: int | None = None
+    for idx in range(1, len(lines)):
+        if lines[idx].rstrip() in {"---", "..."}:
+            end_idx = idx
+            break
+    if end_idx is None:
+        return text
+
+    fm_lines = lines[1:end_idx]
+    replaced = False
+    new_fm_lines: list[str] = []
+    i = 0
+    while i < len(fm_lines):
+        line = fm_lines[i]
+        if not replaced and re.match(r"^(?:name|\"name\"|'name')\s*:", line):
+            new_fm_lines.append(f"name: {new_name}")
+            replaced = True
+            # Skip any multiline continuation lines if `name:` used block scalar
+            rest = line.partition(":")[2].strip()
+            rest_no_comment = re.sub(r"\s+#.*$", "", rest).strip()
+            if _BLOCK_HEADER_RE.match(rest_no_comment):
+                i += 1
+                while i < len(fm_lines) and (
+                    fm_lines[i].strip() == "" or _leading_spaces(fm_lines[i]) > 0
+                ):
+                    i += 1
+                continue
+        else:
+            new_fm_lines.append(line)
+        i += 1
+
+    if not replaced:
+        new_fm_lines.insert(0, f"name: {new_name}")
+
+    rebuilt_lines = [lines[0], *new_fm_lines, *lines[end_idx:]]
+    result = newline.join(rebuilt_lines)
+    return ("\ufeff" + result) if has_bom else result
+
+
+def extract_frontmatter_description(text: str) -> str:
+    """Safely extract a single-line description from Markdown YAML frontmatter."""
+    try:
+        spec = parse_agent_markdown(text, fallback_name="")
+    except AgentCodecError:
+        return ""
+    return " ".join(spec.description.split())
 
 
 def _verify_toml(toml_text: str, spec: AgentSpec) -> bool:

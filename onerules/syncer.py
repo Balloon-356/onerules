@@ -10,8 +10,10 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-from onerules.agents_codec import compile_agent_file
+from onerules.agents_codec import compile_agent_file, rewrite_frontmatter_name
+from onerules.catalog import write_skills_catalog
 from onerules.manifest import (
+    AssetMount,
     Manifest,
     ManifestError,
     ProjectConfig,
@@ -20,6 +22,7 @@ from onerules.manifest import (
     resolve_vault_subpath,
     sanitize_project_id,
     save_manifest,
+    validate_asset_name,
     validate_project_id,
     validate_project_target_path,
 )
@@ -144,6 +147,22 @@ class DetachResult:
     project_id: str
     removed_files: list[Path]
     skipped_conflicts: list[Path]
+
+
+@dataclass
+class MountResult:
+    scope: str
+    kind: str
+    source: str
+    target_name: str
+
+
+@dataclass
+class UnmountResult:
+    scope: str
+    kind: str
+    target_name: str
+    source: str
 
 
 def _dst_key(dst: Path) -> str:
@@ -293,134 +312,254 @@ def _collect_scope_items(
     by_dst: dict[str, PlannedFile],
     warnings: list[str],
     vault_dir: Path,
+    manifest: Manifest,
     tools: list[str],
     scope: str,
-    rules_rel: str,
-    skills_rel: str,
-    agents_rel: str,
+    rules_rel: str | None,
+    skills_rel: str | None,
+    agents_rel: str | None,
+    skills_mounts: list[AssetMount],
+    agents_mounts: list[AssetMount],
     project_path: Path | None,
 ) -> None:
     vault_root = vault_dir.resolve()
     managed_root = home_dir() if project_path is None else project_path
 
-    rules_src = resolve_vault_subpath(vault_dir, rules_rel, f"{scope}.rules")
-    if rules_src.is_symlink() or rules_src.exists():
-        _ensure_inside_vault(vault_root, rules_src, f"{scope}.rules")
-    if rules_src.is_file():
-        rules_bytes = rules_src.read_bytes()
-        rel_src = rules_src.relative_to(vault_root).as_posix()
-        for tool in tools:
-            dst = (
-                global_rule_target(tool)
-                if project_path is None
-                else project_rule_target(tool, project_path)
-            )
-            _add_planned_item(
-                by_dst,
-                dst=dst,
-                managed_root=managed_root,
-                content=rules_bytes,
-                executable=False,
-                source=rel_src,
-                kind="rules",
-                scope=scope,
-                tool=tool,
-            )
-    else:
-        warnings.append(f"Missing rules file for scope '{scope}': {rules_rel}")
-
-    skills_dir = resolve_vault_subpath(vault_dir, skills_rel, f"{scope}.skills_dir")
-    if skills_dir.is_symlink() or skills_dir.exists():
-        _ensure_inside_vault(vault_root, skills_dir, f"{scope}.skills_dir")
-    if skills_dir.is_dir():
-        for skill_entry in sorted(skills_dir.iterdir(), key=lambda p: p.name):
-            if skill_entry.name in IGNORED_SKILL_NAMES:
-                continue
-            if skill_entry.is_symlink() or skill_entry.is_dir():
-                _ensure_inside_vault(vault_root, skill_entry, f"{scope}.skills/{skill_entry.name}")
-            if not skill_entry.is_dir():
-                continue
-            for dirpath, dirnames, filenames in os.walk(skill_entry, followlinks=False):
-                valid_dirs: list[str] = []
-                for d in sorted(dirnames):
-                    if d in IGNORED_SKILL_NAMES:
-                        continue
-                    sub_dir = Path(dirpath) / d
-                    if sub_dir.is_symlink():
-                        _ensure_inside_vault(
-                            vault_root, sub_dir, f"{scope}.skills/{skill_entry.name}/{d}"
-                        )
-                    valid_dirs.append(d)
-                dirnames[:] = valid_dirs
-
-                for fname in sorted(filenames):
-                    src_file = Path(dirpath) / fname
-                    rel_in_skill = src_file.relative_to(skill_entry)
-                    if is_ignored_skill_entry(rel_in_skill):
-                        continue
-                    if src_file.is_symlink():
-                        _ensure_inside_vault(
-                            vault_root,
-                            src_file,
-                            f"{scope}.skills/{skill_entry.name}/{rel_in_skill.as_posix()}",
-                        )
-                    if not src_file.is_file():
-                        continue
-                    content = src_file.read_bytes()
-                    executable = bool(src_file.stat().st_mode & 0o111)
-                    rel_src = src_file.relative_to(vault_root).as_posix()
-                    for tool in tools:
-                        skill_root = (
-                            global_skill_target(tool, skill_entry.name)
-                            if project_path is None
-                            else project_skill_target(tool, project_path, skill_entry.name)
-                        )
-                        _add_planned_item(
-                            by_dst,
-                            dst=skill_root / rel_in_skill,
-                            managed_root=managed_root,
-                            content=content,
-                            executable=executable,
-                            source=rel_src,
-                            kind="skills",
-                            scope=scope,
-                            tool=tool,
-                        )
-
-    agents_dir = resolve_vault_subpath(vault_dir, agents_rel, f"{scope}.agents_dir")
-    if agents_dir.is_symlink() or agents_dir.exists():
-        _ensure_inside_vault(vault_root, agents_dir, f"{scope}.agents_dir")
-    if agents_dir.is_dir():
-        for agent_file in sorted(agents_dir.glob("*.md"), key=lambda p: p.name):
-            if agent_file.is_symlink() or agent_file.exists():
-                _ensure_inside_vault(vault_root, agent_file, f"{scope}.agents/{agent_file.name}")
-            if not agent_file.is_file():
-                continue
-            rel_src = agent_file.relative_to(vault_root).as_posix()
-            raw_bytes = agent_file.read_bytes()
-            compiled_codex: bytes | None = None
+    if rules_rel is not None:
+        rules_src = resolve_vault_subpath(vault_dir, rules_rel, f"{scope}.rules")
+        if rules_src.is_symlink() or rules_src.exists():
+            _ensure_inside_vault(vault_root, rules_src, f"{scope}.rules")
+        if rules_src.is_file():
+            rules_bytes = rules_src.read_bytes()
+            rel_src = rules_src.relative_to(vault_root).as_posix()
             for tool in tools:
                 dst = (
-                    global_agent_target(tool, agent_file.stem)
+                    global_rule_target(tool)
                     if project_path is None
-                    else project_agent_target(tool, project_path, agent_file.stem)
+                    else project_rule_target(tool, project_path)
                 )
-                if tool == "codex":
-                    if compiled_codex is None:
-                        compiled_codex = compile_agent_file(agent_file, rel_src)
-                    content = compiled_codex
-                else:
-                    content = raw_bytes
                 _add_planned_item(
                     by_dst,
                     dst=dst,
                     managed_root=managed_root,
-                    content=content,
+                    content=rules_bytes,
                     executable=False,
                     source=rel_src,
-                    kind="agents",
+                    kind="rules",
                     scope=scope,
                     tool=tool,
+                )
+        else:
+            warnings.append(f"Missing rules file for scope '{scope}': {rules_rel}")
+
+    def _plan_skill_dir(
+        skill_dir: Path,
+        target_name: str,
+        rewrite_name: str | None,
+        label_prefix: str,
+    ) -> None:
+        for dirpath, dirnames, filenames in os.walk(skill_dir, followlinks=False):
+            valid_dirs: list[str] = []
+            for d in sorted(dirnames):
+                if d in IGNORED_SKILL_NAMES:
+                    continue
+                sub_dir = Path(dirpath) / d
+                if sub_dir.is_symlink():
+                    _ensure_inside_vault(
+                        vault_root, sub_dir, f"{label_prefix}/{skill_dir.name}/{d}"
+                    )
+                valid_dirs.append(d)
+            dirnames[:] = valid_dirs
+
+            for fname in sorted(filenames):
+                src_file = Path(dirpath) / fname
+                rel_in_skill = src_file.relative_to(skill_dir)
+                if is_ignored_skill_entry(rel_in_skill):
+                    continue
+                if src_file.is_symlink():
+                    _ensure_inside_vault(
+                        vault_root,
+                        src_file,
+                        f"{label_prefix}/{skill_dir.name}/{rel_in_skill.as_posix()}",
+                    )
+                if not src_file.is_file():
+                    continue
+                raw_bytes = src_file.read_bytes()
+                if rewrite_name is not None and rel_in_skill == Path("SKILL.md"):
+                    try:
+                        text = raw_bytes.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise SyncError(
+                            f"Failed to decode {src_file} as UTF-8 for alias rewrite: {exc}"
+                        ) from exc
+                    content = rewrite_frontmatter_name(text, rewrite_name).encode("utf-8")
+                else:
+                    content = raw_bytes
+                executable = bool(src_file.stat().st_mode & 0o111)
+                rel_src = src_file.relative_to(vault_root).as_posix()
+                for tool in tools:
+                    skill_root = (
+                        global_skill_target(tool, target_name)
+                        if project_path is None
+                        else project_skill_target(tool, project_path, target_name)
+                    )
+                    _add_planned_item(
+                        by_dst,
+                        dst=skill_root / rel_in_skill,
+                        managed_root=managed_root,
+                        content=content,
+                        executable=executable,
+                        source=rel_src,
+                        kind="skills",
+                        scope=scope,
+                        tool=tool,
+                    )
+
+    mounted_skill_origins: dict[str, str] = {}
+    if skills_mounts:
+        skills_lib_root = resolve_vault_subpath(
+            vault_dir, manifest.skills_library, "skills_library"
+        )
+        if skills_lib_root.is_symlink() or skills_lib_root.exists():
+            _ensure_inside_vault(vault_root, skills_lib_root, "skills_library")
+        for mount in skills_mounts:
+            src_skill = skills_lib_root / mount.source
+            if src_skill.is_symlink() or src_skill.exists():
+                _ensure_inside_vault(
+                    vault_root, src_skill, f"skills_library/{mount.source}"
+                )
+            if not src_skill.is_dir():
+                raise SyncError(
+                    f"Mounted skill '{mount.source}' (for scope '{scope}') not found in skills library: {src_skill}"
+                )
+            mounted_skill_origins[mount.target_name] = f"library:{mount.source}"
+            _plan_skill_dir(
+                src_skill,
+                target_name=mount.target_name,
+                rewrite_name=mount.target_name if mount.is_aliased else None,
+                label_prefix=f"{scope}.library_skills",
+            )
+
+    if skills_rel is not None:
+        skills_dir = resolve_vault_subpath(vault_dir, skills_rel, f"{scope}.skills_dir")
+        if skills_dir.is_symlink() or skills_dir.exists():
+            _ensure_inside_vault(vault_root, skills_dir, f"{scope}.skills_dir")
+        if skills_dir.is_dir():
+            for skill_entry in sorted(skills_dir.iterdir(), key=lambda p: p.name):
+                if skill_entry.name in IGNORED_SKILL_NAMES:
+                    continue
+                if skill_entry.is_symlink() or skill_entry.is_dir():
+                    _ensure_inside_vault(
+                        vault_root, skill_entry, f"{scope}.skills/{skill_entry.name}"
+                    )
+                if not skill_entry.is_dir():
+                    continue
+                if skill_entry.name in mounted_skill_origins:
+                    raise SyncError(
+                        f"Skill collision in scope '{scope}': local skill '{skill_entry.name}' "
+                        f"({skills_rel}/{skill_entry.name}) conflicts with mounted "
+                        f"{mounted_skill_origins[skill_entry.name]}."
+                    )
+                _plan_skill_dir(
+                    skill_entry,
+                    target_name=skill_entry.name,
+                    rewrite_name=None,
+                    label_prefix=f"{scope}.skills",
+                )
+
+    def _plan_agent_file(
+        agent_file: Path,
+        target_name: str,
+        rewrite_name: str | None,
+    ) -> None:
+        rel_src = agent_file.relative_to(vault_root).as_posix()
+        raw_bytes = agent_file.read_bytes()
+        rewritten_md_bytes: bytes | None = None
+        compiled_codex: bytes | None = None
+        for tool in tools:
+            dst = (
+                global_agent_target(tool, target_name)
+                if project_path is None
+                else project_agent_target(tool, project_path, target_name)
+            )
+            if tool == "codex":
+                if compiled_codex is None:
+                    compiled_codex = compile_agent_file(
+                        agent_file, rel_src, name_override=rewrite_name
+                    )
+                content = compiled_codex
+            elif rewrite_name is not None:
+                if rewritten_md_bytes is None:
+                    try:
+                        text = raw_bytes.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise SyncError(
+                            f"Failed to decode {agent_file} as UTF-8 for alias rewrite: {exc}"
+                        ) from exc
+                    rewritten_md_bytes = rewrite_frontmatter_name(
+                        text, rewrite_name
+                    ).encode("utf-8")
+                content = rewritten_md_bytes
+            else:
+                content = raw_bytes
+            _add_planned_item(
+                by_dst,
+                dst=dst,
+                managed_root=managed_root,
+                content=content,
+                executable=False,
+                source=rel_src,
+                kind="agents",
+                scope=scope,
+                tool=tool,
+            )
+
+    mounted_agent_origins: dict[str, str] = {}
+    if agents_mounts:
+        agents_lib_root = resolve_vault_subpath(
+            vault_dir, manifest.agents_library, "agents_library"
+        )
+        if agents_lib_root.is_symlink() or agents_lib_root.exists():
+            _ensure_inside_vault(vault_root, agents_lib_root, "agents_library")
+        for mount in agents_mounts:
+            src_agent = agents_lib_root / f"{mount.source}.md"
+            if src_agent.is_symlink() or src_agent.exists():
+                _ensure_inside_vault(
+                    vault_root, src_agent, f"agents_library/{mount.source}.md"
+                )
+            if not src_agent.is_file():
+                raise SyncError(
+                    f"Mounted agent '{mount.source}' (for scope '{scope}') not found in agents library: {src_agent}"
+                )
+            mounted_agent_origins[mount.target_name] = f"library:{mount.source}"
+            _plan_agent_file(
+                src_agent,
+                target_name=mount.target_name,
+                rewrite_name=mount.target_name if mount.is_aliased else None,
+            )
+
+    if agents_rel is not None:
+        agents_dir = resolve_vault_subpath(vault_dir, agents_rel, f"{scope}.agents_dir")
+        if agents_dir.is_symlink() or agents_dir.exists():
+            _ensure_inside_vault(vault_root, agents_dir, f"{scope}.agents_dir")
+        if agents_dir.is_dir():
+            for agent_file in sorted(agents_dir.glob("*.md"), key=lambda p: p.name):
+                if agent_file.is_symlink() or agent_file.exists():
+                    _ensure_inside_vault(
+                        vault_root, agent_file, f"{scope}.agents/{agent_file.name}"
+                    )
+                if not agent_file.is_file():
+                    continue
+                if agent_file.stem in mounted_agent_origins:
+                    raise SyncError(
+                        f"Agent collision in scope '{scope}': local agent '{agent_file.stem}' "
+                        f"({agents_rel}/{agent_file.name}) conflicts with mounted "
+                        f"{mounted_agent_origins[agent_file.stem]}."
+                    )
+                _plan_agent_file(
+                    agent_file,
+                    target_name=agent_file.stem,
+                    rewrite_name=None,
                 )
 
 
@@ -439,11 +578,14 @@ def build_sync_plan(
             by_dst,
             warnings,
             vault_dir=vault_dir,
+            manifest=manifest,
             tools=manifest.tools,
             scope="global",
             rules_rel=manifest.global_config.rules,
             skills_rel=manifest.global_config.skills_dir,
             agents_rel=manifest.global_config.agents_dir,
+            skills_mounts=manifest.global_config.skills,
+            agents_mounts=manifest.global_config.agents,
             project_path=None,
         )
 
@@ -455,11 +597,14 @@ def build_sync_plan(
             by_dst,
             warnings,
             vault_dir=vault_dir,
+            manifest=manifest,
             tools=manifest.tools,
             scope=pid,
             rules_rel=proj.rules,
             skills_rel=proj.skills_dir,
             agents_rel=proj.agents_dir,
+            skills_mounts=proj.skills,
+            agents_mounts=proj.agents,
             project_path=proj.resolved_path(),
         )
 
@@ -510,6 +655,7 @@ def apply_sync(
     dry_run: bool = False,
     force: bool = False,
     prune: bool = False,
+    no_catalog: bool = False,
 ) -> SyncResult:
     """Execute one-way sync from vault to tool targets."""
     plan = build_sync_plan(vault_dir, manifest, scope=scope)
@@ -743,6 +889,9 @@ def apply_sync(
         if not dry_run and (state_changed or (state and not (vault_dir / ".state.json").exists())):
             save_state(vault_dir, state)
 
+    if not dry_run and not no_catalog:
+        write_skills_catalog(vault_dir, manifest)
+
     return result
 
 
@@ -869,6 +1018,8 @@ def _ensure_vault_dirs(vault_dir: Path) -> list[Path]:
     created: list[Path] = []
     for rel in (
         Path("."),
+        Path("skills"),
+        Path("agents"),
         Path("global"),
         Path("global/skills"),
         Path("global/agents"),
@@ -1027,8 +1178,10 @@ def _import_skills_from_roots(
     dest_skills_dir: Path,
     backup_dir: Path | None,
     force: bool,
-) -> tuple[list[str], list[str]]:
+    validate_asset: bool = False,
+) -> tuple[list[str], list[str], list[str]]:
     imported: list[str] = []
+    matched: list[str] = []
     warnings: list[str] = []
     dest_skills_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1042,10 +1195,12 @@ def _import_skills_from_roots(
         for entry in sorted(root.iterdir(), key=lambda p: p.name):
             if entry.name.startswith(".") or entry.name in IGNORED_SKILL_NAMES:
                 continue
+            if entry.is_symlink() and not entry.exists():
+                warnings.append(f"Skipping broken skill symlink: {entry}")
+                continue
             if not entry.is_dir():
                 continue
 
-            _validate_no_broken_symlinks(entry)
             if not (entry / "SKILL.md").is_file():
                 warnings.append(
                     f"Skipping non-skill directory without SKILL.md: {entry}"
@@ -1053,6 +1208,15 @@ def _import_skills_from_roots(
                 continue
 
             name = entry.name
+            if validate_asset:
+                try:
+                    validate_asset_name(name, "skill")
+                except ManifestError as exc:
+                    warnings.append(f"Skipped skill '{name}' from {label} ({entry}): {exc}")
+                    continue
+
+            _validate_no_broken_symlinks(entry)
+
             dst_skill = dest_skills_dir / name
 
             if name in seen_in_pass:
@@ -1067,6 +1231,7 @@ def _import_skills_from_roots(
             if name in preexisting:
                 if _dir_snapshot_hashes(entry) == _dir_snapshot_hashes(dst_skill):
                     seen_in_pass.add(name)
+                    matched.append(name)
                     continue
                 if not force:
                     warnings.append(
@@ -1091,8 +1256,9 @@ def _import_skills_from_roots(
 
             seen_in_pass.add(name)
             imported.append(name)
+            matched.append(name)
 
-    return imported, warnings
+    return imported, matched, warnings
 
 
 def _import_agents_from_roots(
@@ -1100,8 +1266,10 @@ def _import_agents_from_roots(
     dest_agents_dir: Path,
     backup_dir: Path | None,
     force: bool,
-) -> tuple[list[str], list[str]]:
+    validate_asset: bool = False,
+) -> tuple[list[str], list[str], list[str]]:
     imported: list[str] = []
+    matched: list[str] = []
     warnings: list[str] = []
     dest_agents_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1112,9 +1280,18 @@ def _import_agents_from_roots(
         if not root.is_dir():
             continue
         for entry in sorted(root.glob("*.md"), key=lambda p: p.name):
+            if entry.is_symlink() and not entry.exists():
+                warnings.append(f"Skipping broken agent symlink: {entry}")
+                continue
             if not entry.is_file():
                 continue
             fname = entry.name
+            if validate_asset:
+                try:
+                    validate_asset_name(entry.stem, "agent")
+                except ManifestError as exc:
+                    warnings.append(f"Skipped agent '{fname}' from {label} ({entry}): {exc}")
+                    continue
             data = entry.read_bytes()
             dst_agent = dest_agents_dir / fname
 
@@ -1130,6 +1307,7 @@ def _import_agents_from_roots(
             if fname in preexisting:
                 if dst_agent.read_bytes() == data:
                     seen_in_pass.add(fname)
+                    matched.append(entry.stem)
                     continue
                 if not force:
                     warnings.append(
@@ -1147,8 +1325,40 @@ def _import_agents_from_roots(
             _atomic_write_bytes(dst_agent, data, executable=False)
             seen_in_pass.add(fname)
             imported.append(entry.stem)
+            matched.append(entry.stem)
 
-    return imported, warnings
+    return imported, matched, warnings
+
+
+def _append_mounts(
+    existing_mounts: list[AssetMount],
+    names: list[str],
+    scope: str,
+    kind: str,
+    warnings: list[str],
+    local_dir: Path | None = None,
+    local_rel: str | None = None,
+) -> bool:
+    changed = False
+    existing_targets = {m.target_name for m in existing_mounts}
+    for name in names:
+        validate_asset_name(name, f"{scope}.{kind}")
+        if name not in existing_targets:
+            existing_mounts.append(AssetMount(source=name, target_name=name))
+            existing_targets.add(name)
+            changed = True
+        if local_dir is not None and local_rel is not None:
+            if kind == "skills" and (local_dir / name).is_dir():
+                warnings.append(
+                    f"Mounted skill '{name}' in scope '{scope}' also exists in local "
+                    f"'{local_rel}/{name}'; sync will report a collision until the local duplicate is removed."
+                )
+            elif kind == "agents" and (local_dir / f"{name}.md").is_file():
+                warnings.append(
+                    f"Mounted agent '{name}' in scope '{scope}' also exists in local "
+                    f"'{local_rel}/{name}.md'; sync will report a collision until the local duplicate is removed."
+                )
+    return changed
 
 
 def adopt_global(
@@ -1158,14 +1368,16 @@ def adopt_global(
     append_snippet: bool = False,
     remove_legacy: bool = False,
     force: bool = False,
+    to_library: bool = False,
 ) -> AdoptGlobalResult:
     """Import ~/CLAUDE.md (and optionally skills/agents) into vault/global/ with backup."""
     _ensure_vault_dirs(vault_dir)
     manifest_path = vault_dir / "manifest.json"
     if not manifest_path.exists():
-        save_manifest(vault_dir, default_manifest())
+        manifest = default_manifest()
+        save_manifest(vault_dir, manifest)
     else:
-        load_manifest(vault_dir)
+        manifest = load_manifest(vault_dir)
 
     home = home_dir()
     legacy_claude = home / "CLAUDE.md"
@@ -1245,6 +1457,7 @@ def adopt_global(
         elif not vault_rules.exists():
             _atomic_write_text(vault_rules, DEFAULT_GLOBAL_RULES)
 
+    manifest_dirty = False
     imported_skills: list[str] = []
     if include_skills:
         skill_roots = [
@@ -1252,13 +1465,37 @@ def adopt_global(
             ("codex", global_skills_root("codex")),
             ("antigravity", global_skills_root("antigravity")),
         ]
-        imported_skills, skill_warnings = _import_skills_from_roots(
+        dest_skills = (
+            resolve_vault_subpath(vault_dir, manifest.skills_library, "skills_library")
+            if to_library
+            else (vault_dir / "global" / "skills")
+        )
+        imported_skills, matched_skills, skill_warnings = _import_skills_from_roots(
             skill_roots,
-            vault_dir / "global" / "skills",
+            dest_skills,
             backup_dir=backup_dir,
             force=force,
+            validate_asset=to_library,
         )
         warnings.extend(skill_warnings)
+        if to_library:
+            local_skills_dir = (
+                resolve_vault_subpath(
+                    vault_dir, manifest.global_config.skills_dir, "global.skills_dir"
+                )
+                if manifest.global_config.skills_dir is not None
+                else None
+            )
+            if _append_mounts(
+                manifest.global_config.skills,
+                matched_skills,
+                "global",
+                "skills",
+                warnings,
+                local_dir=local_skills_dir,
+                local_rel=manifest.global_config.skills_dir,
+            ):
+                manifest_dirty = True
 
     imported_agents: list[str] = []
     if include_agents:
@@ -1266,13 +1503,40 @@ def adopt_global(
             ("claude", global_agents_root("claude")),
             ("antigravity", global_agents_root("antigravity")),
         ]
-        imported_agents, agent_warnings = _import_agents_from_roots(
+        dest_agents = (
+            resolve_vault_subpath(vault_dir, manifest.agents_library, "agents_library")
+            if to_library
+            else (vault_dir / "global" / "agents")
+        )
+        imported_agents, matched_agents, agent_warnings = _import_agents_from_roots(
             agent_roots,
-            vault_dir / "global" / "agents",
+            dest_agents,
             backup_dir=backup_dir,
             force=force,
+            validate_asset=to_library,
         )
         warnings.extend(agent_warnings)
+        if to_library:
+            local_agents_dir = (
+                resolve_vault_subpath(
+                    vault_dir, manifest.global_config.agents_dir, "global.agents_dir"
+                )
+                if manifest.global_config.agents_dir is not None
+                else None
+            )
+            if _append_mounts(
+                manifest.global_config.agents,
+                matched_agents,
+                "global",
+                "agents",
+                warnings,
+                local_dir=local_agents_dir,
+                local_rel=manifest.global_config.agents_dir,
+            ):
+                manifest_dirty = True
+
+    if manifest_dirty:
+        save_manifest(vault_dir, manifest)
 
     if remove_legacy and imported_rules:
         legacy_claude.unlink()
@@ -1296,6 +1560,7 @@ def adopt_project(
     include_skills: bool = False,
     include_agents: bool = False,
     force: bool = False,
+    to_library: bool = False,
 ) -> AdoptProjectResult:
     """Import existing rules/skills/agents from a project dir into vault/projects/<id>/."""
     if from_source not in {"auto", "agents", "claude"}:
@@ -1384,6 +1649,10 @@ def adopt_project(
         _atomic_write_bytes(backup_dir / "vault_project_AGENTS.md", vault_rules.read_bytes())
     _atomic_write_bytes(vault_rules, chosen_bytes)
 
+    existing_proj = manifest.projects.get(project_id)
+    proj_skills_mounts = list(existing_proj.skills) if existing_proj is not None else []
+    proj_agents_mounts = list(existing_proj.agents) if existing_proj is not None else []
+
     warnings: list[str] = []
     imported_skills: list[str] = []
     if include_skills:
@@ -1391,13 +1660,29 @@ def adopt_project(
             ("claude", project_skills_root("claude", resolved_dir)),
             ("agents", project_skills_root("codex", resolved_dir)),
         ]
-        imported_skills, skill_warnings = _import_skills_from_roots(
+        dest_skills = (
+            resolve_vault_subpath(vault_dir, manifest.skills_library, "skills_library")
+            if to_library
+            else (proj_vault_dir / "skills")
+        )
+        imported_skills, matched_skills, skill_warnings = _import_skills_from_roots(
             skill_roots,
-            proj_vault_dir / "skills",
+            dest_skills,
             backup_dir=backup_dir,
             force=force,
+            validate_asset=to_library,
         )
         warnings.extend(skill_warnings)
+        if to_library:
+            _append_mounts(
+                proj_skills_mounts,
+                matched_skills,
+                project_id,
+                "skills",
+                warnings,
+                local_dir=proj_vault_dir / "skills",
+                local_rel=f"projects/{project_id}/skills",
+            )
 
     imported_agents: list[str] = []
     if include_agents:
@@ -1405,13 +1690,29 @@ def adopt_project(
             ("claude", project_agents_root("claude", resolved_dir)),
             ("antigravity", project_agents_root("antigravity", resolved_dir)),
         ]
-        imported_agents, agent_warnings = _import_agents_from_roots(
+        dest_agents = (
+            resolve_vault_subpath(vault_dir, manifest.agents_library, "agents_library")
+            if to_library
+            else (proj_vault_dir / "agents")
+        )
+        imported_agents, matched_agents, agent_warnings = _import_agents_from_roots(
             agent_roots,
-            proj_vault_dir / "agents",
+            dest_agents,
             backup_dir=backup_dir,
             force=force,
+            validate_asset=to_library,
         )
         warnings.extend(agent_warnings)
+        if to_library:
+            _append_mounts(
+                proj_agents_mounts,
+                matched_agents,
+                project_id,
+                "agents",
+                warnings,
+                local_dir=proj_vault_dir / "agents",
+                local_rel=f"projects/{project_id}/agents",
+            )
 
     manifest.projects[project_id] = ProjectConfig(
         project_id=project_id,
@@ -1419,6 +1720,8 @@ def adopt_project(
         rules=rules_rel,
         skills_dir=f"projects/{project_id}/skills",
         agents_dir=f"projects/{project_id}/agents",
+        skills=proj_skills_mounts,
+        agents=proj_agents_mounts,
     )
     save_manifest(vault_dir, manifest)
 
@@ -1507,4 +1810,143 @@ def detach_project(
         project_id=project_id,
         removed_files=removed_files,
         skipped_conflicts=skipped_conflicts,
+    )
+
+
+def mount_asset(
+    vault_dir: Path,
+    scope: str,
+    source_name: str,
+    kind: str = "skill",
+    alias: str | None = None,
+) -> MountResult:
+    """Mount a skill or agent from the unified vault library onto a scope."""
+    if kind not in {"skill", "agent"}:
+        raise SyncError(f"Invalid asset kind {kind!r}; expected 'skill' or 'agent'.")
+
+    manifest = load_manifest(vault_dir)
+    if scope != "global" and scope not in manifest.projects:
+        raise SyncError(f"Unknown scope {scope!r}.")
+
+    validated_source = validate_asset_name(source_name, "source")
+    target_name = (
+        validate_asset_name(alias, "alias") if alias is not None else validated_source
+    )
+    vault_root = vault_dir.resolve()
+
+    if kind == "skill":
+        lib_root = resolve_vault_subpath(vault_dir, manifest.skills_library, "skills_library")
+        src_path = lib_root / validated_source
+        if src_path.is_symlink() or src_path.exists():
+            _ensure_inside_vault(vault_root, src_path, f"skills_library/{validated_source}")
+        if not src_path.is_dir():
+            raise SyncError(
+                f"Skill '{validated_source}' not found in skills library: {src_path}"
+            )
+        mounts = (
+            manifest.global_config.skills
+            if scope == "global"
+            else manifest.projects[scope].skills
+        )
+        local_rel = (
+            manifest.global_config.skills_dir
+            if scope == "global"
+            else manifest.projects[scope].skills_dir
+        )
+        if local_rel is not None:
+            local_path = resolve_vault_subpath(vault_dir, local_rel, f"{scope}.skills_dir") / target_name
+            if local_path.is_dir():
+                raise SyncError(
+                    f"Cannot mount '{target_name}' in scope '{scope}': collides with local skill {local_rel}/{target_name}."
+                )
+    else:
+        lib_root = resolve_vault_subpath(vault_dir, manifest.agents_library, "agents_library")
+        src_path = lib_root / f"{validated_source}.md"
+        if src_path.is_symlink() or src_path.exists():
+            _ensure_inside_vault(vault_root, src_path, f"agents_library/{validated_source}.md")
+        if not src_path.is_file():
+            raise SyncError(
+                f"Agent '{validated_source}' not found in agents library: {src_path}"
+            )
+        mounts = (
+            manifest.global_config.agents
+            if scope == "global"
+            else manifest.projects[scope].agents
+        )
+        local_rel = (
+            manifest.global_config.agents_dir
+            if scope == "global"
+            else manifest.projects[scope].agents_dir
+        )
+        if local_rel is not None:
+            local_path = (
+                resolve_vault_subpath(vault_dir, local_rel, f"{scope}.agents_dir")
+                / f"{target_name}.md"
+            )
+            if local_path.is_file():
+                raise SyncError(
+                    f"Cannot mount '{target_name}' in scope '{scope}': collides with local agent {local_rel}/{target_name}.md."
+                )
+
+    if any(m.target_name == target_name for m in mounts):
+        raise SyncError(
+            f"Target name '{target_name}' ({kind}) is already mounted in scope '{scope}'."
+        )
+
+    mounts.append(AssetMount(source=validated_source, target_name=target_name))
+    save_manifest(vault_dir, manifest)
+
+    return MountResult(
+        scope=scope,
+        kind=kind,
+        source=validated_source,
+        target_name=target_name,
+    )
+
+
+def unmount_asset(
+    vault_dir: Path,
+    scope: str,
+    target_name: str,
+    kind: str = "skill",
+) -> UnmountResult:
+    """Unmount a library skill or agent from a scope in manifest.json."""
+    if kind not in {"skill", "agent"}:
+        raise SyncError(f"Invalid asset kind {kind!r}; expected 'skill' or 'agent'.")
+
+    manifest = load_manifest(vault_dir)
+    if scope != "global" and scope not in manifest.projects:
+        raise SyncError(f"Unknown scope {scope!r}.")
+
+    mounts = (
+        manifest.global_config.skills
+        if (scope == "global" and kind == "skill")
+        else manifest.global_config.agents
+        if (scope == "global" and kind == "agent")
+        else manifest.projects[scope].skills
+        if kind == "skill"
+        else manifest.projects[scope].agents
+    )
+
+    idx_to_remove: int | None = None
+    removed_source = ""
+    for idx, mount in enumerate(mounts):
+        if mount.target_name == target_name:
+            idx_to_remove = idx
+            removed_source = mount.source
+            break
+
+    if idx_to_remove is None:
+        raise SyncError(
+            f"{kind.capitalize()} '{target_name}' is not mounted in scope '{scope}'."
+        )
+
+    mounts.pop(idx_to_remove)
+    save_manifest(vault_dir, manifest)
+
+    return UnmountResult(
+        scope=scope,
+        kind=kind,
+        target_name=target_name,
+        source=removed_source,
     )

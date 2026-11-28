@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "onerules"
+version = "0.1.0"
+description = "One-way, single-source-of-truth configuration distributor for Claude Code, Codex CLI, and Antigravity."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Sapphire-356", email = "hwn2018@mail.ustc.edu.cn" }]
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["claude-code", "codex", "antigravity", "agents", "dotfiles", "rules"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Build Tools",
+]
+
+[project.urls]
+Homepage = "https://github.com/Balloon-356/onerules"
+Repository = "https://github.com/Balloon-356/onerules"
+Issues = "https://github.com/Balloon-356/onerules/issues"
+
+[project.scripts]
+onerules = "onerules.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["onerules*"]
